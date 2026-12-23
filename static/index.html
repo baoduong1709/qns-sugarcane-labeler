@@ -1,0 +1,866 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QNS Sugarcane Smart Labeler — SAM + SegFormer-B2 Studio</title>
+  <style>
+    :root {
+      --bg: #0f141b;
+      --panel: #161d27;
+      --panel-2: #1d2634;
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #eef2f6;
+      --muted: #94a3b8;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --error: #ef4444;
+      --c1: #38bdf8;
+      --c2: #3b82f6;
+      --c3: #f59e0b;
+      --c4: #22c55e;
+      --c5: #64748b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--text); font-size: 13px;
+      height: 100vh; overflow: hidden; display: flex; flex-direction: column;
+    }
+    .tabular { font-variant-numeric: tabular-nums; }
+    button { font-family: inherit; cursor: pointer; border: none; background: none; color: inherit; }
+
+    /* Top Header */
+    header {
+      height: 52px; padding: 0 16px; background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13.5px; white-space: nowrap; }
+    .dot-live { width: 8px; height: 8px; border-radius: 50%; background: var(--success); flex-shrink: 0; }
+    .toolbar { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; }
+    .tool-group {
+      display: flex; align-items: center; gap: 3px; padding: 3px;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    }
+    .btn {
+      padding: 5px 8px; border-radius: 6px; font-size: 12px; font-weight: 500;
+      color: var(--muted); transition: background 0.15s, color 0.15s; white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .btn:hover { background: var(--panel-2); color: var(--text); }
+    .btn.active { background: var(--primary); color: #fff; }
+    .btn-outline { border: 1px solid var(--border); background: var(--panel-2); color: var(--text); }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-success { background: #15803d; color: #fff; }
+    .btn-success:hover { background: #166534; }
+    .btn-danger { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.3); }
+    .btn-danger:hover { background: rgba(239, 68, 68, 0.25); }
+    .kbd {
+      font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px;
+      border-radius: 4px; background: rgba(255,255,255,0.09); color: var(--text);
+    }
+
+    /* Main 3-Column Body */
+    .workspace { flex: 1; display: grid; grid-template-columns: 230px 1fr 300px; min-height: 0; }
+    .sidebar-left, .sidebar-right {
+      background: var(--panel); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .sidebar-right { border-right: none; border-left: 1px solid var(--border); }
+    .pane-head {
+      padding: 12px 14px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 13px;
+    }
+    .scroll-area { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+
+    /* Image List */
+    .img-item {
+      padding: 9px 10px; border-radius: 8px; border: 1px solid transparent;
+      display: flex; flex-direction: column; gap: 4px; text-align: left;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .img-item:hover { background: var(--panel-2); }
+    .img-item.active { background: var(--panel-2); border-color: var(--primary); }
+    .img-title { font-weight: 500; font-size: 12.5px; color: var(--text); word-break: break-all; }
+    .img-meta { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+    .prog-bar { height: 4px; border-radius: 99px; background: var(--bg); overflow: hidden; }
+    .prog-fill { height: 100%; background: var(--success); border-radius: 99px; }
+
+    /* Center Canvas Stage */
+    .stage-wrap {
+      position: relative; background: #0a0e14; overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #stage-canvas { display: block; image-rendering: auto; cursor: crosshair; }
+    .stage-hud {
+      position: absolute; bottom: 12px; left: 12px; right: 12px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      pointer-events: none;
+    }
+    .hud-pill {
+      pointer-events: auto; background: rgba(15, 20, 27, 0.88);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 6px 12px; font-size: 12px; color: var(--muted);
+      display: flex; align-items: center; gap: 10px;
+    }
+    .hud-pill strong { color: var(--text); font-weight: 600; }
+
+    /* Right Inspector */
+    .sec { padding: 12px 14px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+    .sec-title { font-size: 12px; font-weight: 600; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+    .cls-btn {
+      width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg); display: flex; align-items: center; justify-content: space-between;
+      font-size: 12.5px; transition: border-color 0.15s, background 0.15s;
+    }
+    .cls-btn:hover { background: var(--panel-2); }
+    .cls-btn.active { border-color: #fff; background: var(--panel-2); font-weight: 600; }
+    .swatch { width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0; }
+    .row { display: flex; align-items: center; gap: 8px; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .scale-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+    .scale-btn {
+      padding: 5px 4px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--bg); font-size: 11.5px; color: var(--muted); text-align: center;
+    }
+    .scale-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+    .inst-list { max-height: 135px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+    .inst-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 8px; border-radius: 6px; background: var(--bg); font-size: 12px;
+    }
+    .toast {
+      position: fixed; top: 62px; left: 50%; transform: translateX(-50%);
+      background: #1e293b; border: 1px solid rgba(255,255,255,0.16); color: #fff;
+      padding: 8px 16px; border-radius: 8px; font-size: 12.5px; z-index: 100;
+      opacity: 0; pointer-events: none; transition: opacity 0.2s;
+    }
+    .toast.show { opacity: 1; }
+    input[type="range"] { accent-color: var(--primary); cursor: pointer; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand">
+      <span class="dot-live"></span>
+      <span>QNS Labeler</span>
+      <span style="color:var(--muted);font-weight:400;font-size:11.5px" id="device-badge">CUDA · SAM</span>
+    </div>
+
+    <div class="toolbar">
+      <div class="tool-group">
+        <button class="btn active" data-tool="sam" title="Chuột trái chọn, chuột phải loại khe">SAM <span class="kbd">S</span></button>
+        <button class="btn" data-tool="poly" title="Chấm đa giác quanh cây mía">Polygon <span class="kbd">P</span></button>
+        <button class="btn" data-tool="brush" title="Tô cọ trực tiếp">Cọ <span class="kbd">B</span></button>
+        <button class="btn" data-tool="eraser" title="Tẩy nhãn">Tẩy <span class="kbd">E</span></button>
+      </div>
+
+      <div class="tool-group" style="padding:3px 8px;gap:6px;font-size:11.5px;color:var(--muted)">
+        <span>Cọ:<strong id="brush-val" style="color:var(--text)" class="tabular">14px</strong></span>
+        <input id="brush-size" type="range" min="4" max="50" value="14" style="width:52px" />
+        <span>Mờ:<strong id="op-val" style="color:var(--text)" class="tabular">52%</strong></span>
+        <input id="mask-opacity" type="range" min="0" max="90" value="52" style="width:52px" />
+      </div>
+
+      <button class="btn btn-outline" id="btn-undo">Hoàn tác <span class="kbd">^Z</span></button>
+      <button class="btn btn-outline" id="btn-toggle-mask">Ẩn/Hiện <span class="kbd">H</span></button>
+      <button class="btn btn-outline" id="btn-reset-zoom">Khớp <span class="kbd">R</span></button>
+      <button class="btn btn-outline" id="btn-predict-ai" title="Chạy thử mô hình SegFormer-B2 vừa huấn luyện lên ảnh đang mở">Thử AI B2</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- LEFT: IMAGE LIST + UPLOAD -->
+    <aside class="sidebar-left">
+      <div class="pane-head">
+        <span>Ô ảnh gán nhãn (<span id="img-count">0</span>)</span>
+        <label class="btn btn-primary" style="padding:4px 9px;font-size:11.5px;cursor:pointer">
+          + Tải lên
+          <input id="file-upload" type="file" accept=".jpg,.jpeg,.png,.webp,.mp4,.avi,.mkv,.mov" style="display:none" />
+        </label>
+      </div>
+      <div class="scroll-area" id="image-list"></div>
+    </aside>
+
+    <!-- CENTER: INTERACTIVE CANVAS -->
+    <main class="stage-wrap" id="stage-wrap">
+      <canvas id="stage-canvas"></canvas>
+      <div class="stage-hud">
+        <div class="hud-pill" id="tool-hint">
+          <span><strong>Smart SAM:</strong> Chuột trái = chọn cây mía · Chuột phải = loại khe nền · <span class="kbd">Enter</span> Lưu vùng · <span class="kbd">Esc</span> Hủy · Lăn chuột = Phóng to</span>
+        </div>
+        <div class="hud-pill tabular">
+          <span id="zoom-readout">100%</span>
+          <span id="sam-ms-readout">SAM sẵn sàng</span>
+        </div>
+      </div>
+    </main>
+
+    <!-- RIGHT: CLASSES, SAM CONTROLS, STATS, EXPORT & TRAIN -->
+    <aside class="sidebar-right">
+      <div class="sec">
+        <div class="sec-title"><span>1. Chọn lớp nhãn (phím 1–5)</span><span class="tabular" id="cov-badge">Phủ 0%</span></div>
+        <div style="display:flex;flex-direction:column;gap:5px" id="class-list"></div>
+      </div>
+
+      <div class="sec" id="sam-panel">
+        <div class="sec-title"><span>2. Điều khiển Smart SAM</span><span id="sam-score" class="tabular">—</span></div>
+        <div class="scale-row">
+          <button class="scale-btn active" data-scale="0">Nhỏ (Cây)</button>
+          <button class="scale-btn" data-scale="1">Vừa</button>
+          <button class="scale-btn" data-scale="2">Lớn</button>
+          <button class="scale-btn" data-scale="-1">Tự động</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:2px">
+          <button class="btn btn-success" style="justify-content:center" id="btn-commit">Lưu vùng <span class="kbd">Enter</span></button>
+          <button class="btn btn-danger" style="justify-content:center" id="btn-clear-draft">Hủy nháp <span class="kbd">Esc</span></button>
+        </div>
+      </div>
+
+      <div class="sec" style="flex:1;min-height:0">
+        <div class="sec-title"><span>3. Đối tượng đã khoanh (<span id="inst-count">0</span>)</span><button class="btn" style="padding:2px 6px;font-size:11px;color:#fca5a5" id="btn-clear-all">Xóa hết ảnh</button></div>
+        <div class="inst-list" id="inst-list"></div>
+      </div>
+
+      <div class="sec" style="border-bottom:none;background:rgba(0,0,0,0.18)">
+        <div class="sec-title"><span>4. Xuất dữ liệu &amp; Huấn luyện GPU</span></div>
+        <div id="train-box" style="font-size:11.5px;color:var(--muted)" class="tabular">Chưa huấn luyện</div>
+        <div class="prog-bar" style="height:6px"><div id="train-prog" class="prog-fill" style="width:0%;background:var(--primary)"></div></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px">
+          <button class="btn btn-outline" style="justify-content:center" id="btn-export">Xuất COCO/YOLO</button>
+          <button class="btn btn-primary" style="justify-content:center" id="btn-train">Huấn luyện B2</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const CLASSES = {
+      1: { name: 'Thân mía sáng', hex: '#38bdf8', rgb: [56, 189, 248] },
+      2: { name: 'Thân mía sẫm',  hex: '#3b82f6', rgb: [59, 130, 246] },
+      3: { name: 'Lá khô / bẹ lá', hex: '#f59e0b', rgb: [245, 158, 11] },
+      4: { name: 'Lá xanh / ngọn', hex: '#22c55e', rgb: [34, 197, 94] },
+      5: { name: 'Nền / kim loại', hex: '#64748b', rgb: [100, 116, 139] },
+    };
+
+    // State
+    let images = [];
+    let curImg = null;
+    let baseImgEl = new Image();
+    let imgW = 0, imgH = 0;
+
+    // Offscreen label mask buffer (Uint8Array of class IDs 0..5, size imgW * imgH)
+    let maskBuf = null;
+    let undoStack = [];
+    let instances = []; // [{id, class_id, polygons}]
+
+    // Tool & view state
+    let tool = 'sam'; // sam | poly | brush | eraser
+    let activeClass = 1;
+    let samScale = 0;
+    let brushSize = 14;
+    let maskOpacity = 0.52;
+    let showMask = true;
+
+    // Viewport transform
+    let zoom = 1, panX = 0, panY = 0;
+    let spaceDown = false, isPanning = false, panStart = {x:0, y:0};
+    let isDrawing = false, lastPt = null;
+
+    // Draft SAM / Polygon state
+    let samPoints = [];   // [{x, y, label}]
+    let samPolys = [];    // [[[x,y], ...]]
+    let polyDraft = [];   // [[x, y], ...]
+
+    const stageWrap = document.getElementById('stage-wrap');
+    const canvas = document.getElementById('stage-canvas');
+    const ctx = canvas.getContext('2d');
+
+    // Offscreen overlay canvas for fast mask rendering
+    const maskCanvas = document.createElement('canvas');
+    const maskCtx = maskCanvas.getContext('2d');
+
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.textContent = msg; t.classList.add('show');
+      clearTimeout(t._tm);
+      t._tm = setTimeout(() => t.classList.remove('show'), 2600);
+    }
+
+    function resizeStage() {
+      canvas.width = stageWrap.clientWidth;
+      canvas.height = stageWrap.clientHeight;
+      draw();
+    }
+    window.addEventListener('resize', resizeStage);
+
+    function fitToScreen() {
+      if (!imgW || !imgH) return;
+      const pad = 28;
+      const sx = (canvas.width - pad * 2) / imgW;
+      const sy = (canvas.height - pad * 2) / imgH;
+      zoom = Math.min(sx, sy, 2.0);
+      panX = (canvas.width - imgW * zoom) / 2;
+      panY = (canvas.height - imgH * zoom) / 2;
+      document.getElementById('zoom-readout').textContent = Math.round(zoom * 100) + '%';
+      draw();
+    }
+
+    function screenToImg(clientX, clientY) {
+      const r = canvas.getBoundingClientRect();
+      return {
+        x: (clientX - r.left - panX) / zoom,
+        y: (clientY - r.top - panY) / zoom,
+      };
+    }
+
+    function rebuildMaskCanvas() {
+      if (!maskBuf || !imgW || !imgH) return;
+      maskCanvas.width = imgW; maskCanvas.height = imgH;
+      const imgData = maskCtx.createImageData(imgW, imgH);
+      const d = imgData.data;
+      const alpha = Math.round(maskOpacity * 255);
+      for (let i = 0; i < maskBuf.length; i++) {
+        const c = maskBuf[i];
+        if (c > 0 && CLASSES[c]) {
+          const rgb = CLASSES[c].rgb;
+          const o = i * 4;
+          d[o] = rgb[0]; d[o+1] = rgb[1]; d[o+2] = rgb[2]; d[o+3] = alpha;
+        }
+      }
+      maskCtx.putImageData(imgData, 0, 0);
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (!imgW || !imgH) return;
+      ctx.save();
+      ctx.translate(panX, panY);
+      ctx.scale(zoom, zoom);
+
+      // 1. Base sugarcane photo
+      ctx.drawImage(baseImgEl, 0, 0, imgW, imgH);
+
+      // 2. Committed mask overlay
+      if (showMask && maskBuf) {
+        ctx.drawImage(maskCanvas, 0, 0);
+        // Crisp outlines around committed stalk instances (class 1 & 2)
+        ctx.lineWidth = 1.5 / zoom;
+        for (const inst of instances) {
+          if (!inst.polygons) continue;
+          ctx.strokeStyle = (inst.class_id === 1 || inst.class_id === 2) ? '#ffffff' : CLASSES[inst.class_id].hex;
+          for (const poly of inst.polygons) {
+            if (poly.length < 3) continue;
+            ctx.beginPath();
+            ctx.moveTo(poly[0][0], poly[0][1]);
+            for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1]);
+            ctx.closePath();
+            ctx.stroke();
+          }
+        }
+      }
+
+      // 3. Live SAM preview polygons
+      if (samPolys.length > 0) {
+        const rgb = CLASSES[activeClass].rgb;
+        ctx.fillStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.48)`;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.0 / zoom;
+        for (const poly of samPolys) {
+          if (poly.length < 3) continue;
+          ctx.beginPath();
+          ctx.moveTo(poly[0][0], poly[0][1]);
+          for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1]);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      // 4. SAM positive/negative click markers
+      for (const pt of samPoints) {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 5 / zoom, 0, Math.PI * 2);
+        ctx.fillStyle = pt.label === 1 ? '#22c55e' : '#ef4444';
+        ctx.fill();
+        ctx.lineWidth = 1.8 / zoom;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+      }
+
+      // 5. Polygon manual draft
+      if (polyDraft.length > 0) {
+        ctx.strokeStyle = CLASSES[activeClass].hex;
+        ctx.lineWidth = 2 / zoom;
+        ctx.beginPath();
+        ctx.moveTo(polyDraft[0][0], polyDraft[0][1]);
+        for (let i = 1; i < polyDraft.length; i++) ctx.lineTo(polyDraft[i][0], polyDraft[i][1]);
+        ctx.stroke();
+        for (const pt of polyDraft) {
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], 4 / zoom, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff'; ctx.fill();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // ---------- MASK OPERATIONS ----------
+    function pushUndo() {
+      if (!maskBuf) return;
+      undoStack.push({ buf: new Uint8Array(maskBuf), insts: JSON.parse(JSON.stringify(instances)) });
+      if (undoStack.length > 25) undoStack.shift();
+    }
+
+    function rasterizePolygonsIntoMask(polys, classId) {
+      const tmp = document.createElement('canvas');
+      tmp.width = imgW; tmp.height = imgH;
+      const tctx = tmp.getContext('2d');
+      tctx.fillStyle = '#ffffff';
+      for (const poly of polys) {
+        if (poly.length < 3) continue;
+        tctx.beginPath();
+        tctx.moveTo(poly[0][0], poly[0][1]);
+        for (let i = 1; i < poly.length; i++) tctx.lineTo(poly[i][0], poly[i][1]);
+        tctx.closePath();
+        tctx.fill();
+      }
+      const d = tctx.getImageData(0, 0, imgW, imgH).data;
+      let area = 0;
+      for (let i = 0; i < maskBuf.length; i++) {
+        if (d[i * 4] > 127) { maskBuf[i] = classId; area++; }
+      }
+      return area;
+    }
+
+    function paintBrushLine(p0, p1, classId) {
+      const r = brushSize / 2;
+      const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      const steps = Math.max(1, Math.ceil(dist / Math.max(1, r * 0.35)));
+      const r2 = r * r;
+      for (let s = 0; s <= steps; s++) {
+        const cx = p0.x + (p1.x - p0.x) * (s / steps);
+        const cy = p0.y + (p1.y - p0.y) * (s / steps);
+        const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(imgW - 1, Math.ceil(cx + r));
+        const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(imgH - 1, Math.ceil(cy + r));
+        for (let y = y0; y <= y1; y++) {
+          const dy2 = (y - cy) * (y - cy);
+          const row = y * imgW;
+          for (let x = x0; x <= x1; x++) {
+            if ((x - cx) * (x - cx) + dy2 <= r2) maskBuf[row + x] = classId;
+          }
+        }
+      }
+    }
+
+    function encodeMaskPngB64() {
+      const tmp = document.createElement('canvas');
+      tmp.width = imgW; tmp.height = imgH;
+      const tctx = tmp.getContext('2d');
+      const idata = tctx.createImageData(imgW, imgH);
+      const d = idata.data;
+      for (let i = 0; i < maskBuf.length; i++) {
+        const v = maskBuf[i];
+        const o = i * 4;
+        d[o] = v; d[o+1] = v; d[o+2] = v; d[o+3] = 255;
+      }
+      tctx.putImageData(idata, 0, 0);
+      return tmp.toDataURL('image/png');
+    }
+
+    async function saveCurrentMask() {
+      if (!curImg || !maskBuf) return;
+      updateLocalStats();
+      const res = await fetch('/api/save_mask', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_id: curImg.id, mask_png_b64: encodeMaskPngB64(), instances }),
+      });
+      if (res.ok) {
+        const st = await res.json();
+        curImg.labeled_pct = st.labeled_pct;
+        curImg.instances = st.instances;
+        renderImageList();
+      }
+    }
+
+    function updateLocalStats() {
+      if (!maskBuf) return;
+      let labeled = 0;
+      const cnt = {1:0, 2:0, 3:0, 4:0, 5:0};
+      for (let i = 0; i < maskBuf.length; i++) {
+        const v = maskBuf[i];
+        if (v > 0) { labeled++; cnt[v]++; }
+      }
+      const pct = (labeled / maskBuf.length * 100).toFixed(1);
+      document.getElementById('cov-badge').textContent = `Phủ ${pct}%`;
+      renderClassList(cnt, maskBuf.length);
+      renderInstanceList();
+    }
+
+    // ---------- SAM API ----------
+    async function runSamPreview() {
+      if (!curImg || samPoints.length === 0) { samPolys = []; draw(); return; }
+      document.getElementById('sam-ms-readout').textContent = 'Đang chạy SAM...';
+      try {
+        const res = await fetch('/api/sam/predict', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image_id: curImg.id,
+            points: samPoints.map(p => [p.x, p.y]),
+            labels: samPoints.map(p => p.label),
+            scale_idx: samScale,
+          }),
+        });
+        if (!res.ok) {
+          const err = await res.json();
+          showToast(err.detail || 'Lỗi SAM');
+          return;
+        }
+        const data = await res.json();
+        samPolys = data.polygons || [];
+        document.getElementById('sam-ms-readout').textContent = `SAM: ${data.ms} ms`;
+        document.getElementById('sam-score').textContent = `IoU ${(data.score * 100).toFixed(0)}% · ${data.area_px}px`;
+        draw();
+      } catch (e) {
+        showToast('Mất kết nối server SAM');
+      }
+    }
+
+    function commitDraft() {
+      if (tool === 'sam' && samPolys.length > 0) {
+        pushUndo();
+        const area = rasterizePolygonsIntoMask(samPolys, activeClass);
+        instances.push({ id: Date.now(), class_id: activeClass, polygons: samPolys, area_px: area });
+        samPoints = []; samPolys = [];
+        document.getElementById('sam-score').textContent = '—';
+        rebuildMaskCanvas(); draw(); saveCurrentMask();
+        showToast(`Đã lưu 1 vùng "${CLASSES[activeClass].name}"`);
+      } else if (tool === 'poly' && polyDraft.length >= 3) {
+        pushUndo();
+        const area = rasterizePolygonsIntoMask([polyDraft], activeClass);
+        instances.push({ id: Date.now(), class_id: activeClass, polygons: [polyDraft], area_px: area });
+        polyDraft = [];
+        rebuildMaskCanvas(); draw(); saveCurrentMask();
+        showToast(`Đã lưu đa giác "${CLASSES[activeClass].name}"`);
+      }
+    }
+
+    function clearDraft() {
+      samPoints = []; samPolys = []; polyDraft = [];
+      document.getElementById('sam-score').textContent = '—';
+      draw();
+    }
+
+    // ---------- CANVAS EVENTS ----------
+    canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      const r = canvas.getBoundingClientRect();
+      const mx = e.clientX - r.left, my = e.clientY - r.top;
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      const newZoom = Math.max(0.3, Math.min(8.0, zoom * factor));
+      panX = mx - (mx - panX) * (newZoom / zoom);
+      panY = my - (my - panY) * (newZoom / zoom);
+      zoom = newZoom;
+      document.getElementById('zoom-readout').textContent = Math.round(zoom * 100) + '%';
+      draw();
+    }, { passive: false });
+
+    canvas.addEventListener('mousedown', e => {
+      if (!curImg) return;
+      if (e.button === 1 || (spaceDown && e.button === 0)) {
+        isPanning = true; panStart = { x: e.clientX - panX, y: e.clientY - panY };
+        canvas.style.cursor = 'grabbing'; return;
+      }
+      const pt = screenToImg(e.clientX, e.clientY);
+      if (pt.x < 0 || pt.y < 0 || pt.x >= imgW || pt.y >= imgH) return;
+
+      if (tool === 'sam') {
+        const label = (e.button === 2) ? 0 : 1; // Left = positive, Right = negative!
+        samPoints.push({ x: pt.x, y: pt.y, label });
+        draw();
+        runSamPreview();
+      } else if (tool === 'poly') {
+        if (e.button === 2) { polyDraft.pop(); draw(); return; }
+        polyDraft.push([pt.x, pt.y]);
+        draw();
+      } else if (tool === 'brush' || tool === 'eraser') {
+        pushUndo();
+        isDrawing = true; lastPt = pt;
+        paintBrushLine(pt, pt, tool === 'eraser' ? 0 : activeClass);
+        rebuildMaskCanvas(); draw();
+      }
+    });
+
+    canvas.addEventListener('dblclick', () => {
+      if (tool === 'poly' && polyDraft.length >= 3) commitDraft();
+    });
+
+    window.addEventListener('mousemove', e => {
+      if (isPanning) { panX = e.clientX - panStart.x; panY = e.clientY - panStart.y; draw(); return; }
+      if (isDrawing && (tool === 'brush' || tool === 'eraser')) {
+        const pt = screenToImg(e.clientX, e.clientY);
+        paintBrushLine(lastPt, pt, tool === 'eraser' ? 0 : activeClass);
+        lastPt = pt;
+        rebuildMaskCanvas(); draw();
+      }
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (isPanning) { isPanning = false; canvas.style.cursor = 'crosshair'; }
+      if (isDrawing) { isDrawing = false; saveCurrentMask(); }
+    });
+
+    // Keyboard shortcuts
+    window.addEventListener('keydown', e => {
+      if (e.target.tagName === 'INPUT') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (tool === 'sam' && samPolys.length > 0) { commitDraft(); return; }
+        spaceDown = true; canvas.style.cursor = 'grab'; return;
+      }
+      if (e.key === 'Enter') { e.preventDefault(); commitDraft(); }
+      else if (e.key === 'Escape') { clearDraft(); }
+      else if (e.key.toLowerCase() === 's') setTool('sam');
+      else if (e.key.toLowerCase() === 'p') setTool('poly');
+      else if (e.key.toLowerCase() === 'b') setTool('brush');
+      else if (e.key.toLowerCase() === 'e') setTool('eraser');
+      else if (e.key.toLowerCase() === 'h') { showMask = !showMask; draw(); }
+      else if (e.key.toLowerCase() === 'r') fitToScreen();
+      else if (['1','2','3','4','5'].includes(e.key)) { activeClass = Number(e.key); updateLocalStats(); draw(); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); doUndo(); }
+    });
+    window.addEventListener('keyup', e => {
+      if (e.code === 'Space') { spaceDown = false; canvas.style.cursor = 'crosshair'; }
+    });
+
+    function doUndo() {
+      if (samPoints.length > 0) { samPoints.pop(); runSamPreview(); return; }
+      if (polyDraft.length > 0) { polyDraft.pop(); draw(); return; }
+      if (undoStack.length === 0) return;
+      const prev = undoStack.pop();
+      maskBuf = prev.buf; instances = prev.insts;
+      rebuildMaskCanvas(); draw(); saveCurrentMask();
+    }
+
+    function setTool(t) {
+      tool = t;
+      document.querySelectorAll('[data-tool]').forEach(b => b.classList.toggle('active', b.dataset.tool === t));
+      const hints = {
+        sam: '<strong>Smart SAM:</strong> Chuột trái = chọn cây mía · Chuột phải = loại khe nền · <span class="kbd">Enter</span> Lưu vùng · <span class="kbd">Esc</span> Hủy',
+        poly: '<strong>Vẽ Polygon:</strong> Chuột trái chấm đỉnh · Chuột phải lùi 1 đỉnh · Double-click hoặc <span class="kbd">Enter</span> để khép kín',
+        brush: '<strong>Cọ sửa viền:</strong> Giữ chuột trái tô trực tiếp theo lớp đang chọn · Chỉnh cỡ cọ ở thanh trên',
+        eraser: '<strong>Tẩy nhãn:</strong> Giữ chuột trái để xóa vùng nhãn bị lem',
+      };
+      document.getElementById('tool-hint').innerHTML = hints[t];
+    }
+
+    // ---------- UI RENDERERS ----------
+    function renderClassList(cnt = {}, tot = 1) {
+      const wrap = document.getElementById('class-list');
+      wrap.innerHTML = '';
+      for (let cid = 1; cid <= 5; cid++) {
+        const info = CLASSES[cid];
+        const pct = cnt[cid] ? (cnt[cid] / tot * 100).toFixed(1) + '%' : '0%';
+        const b = document.createElement('button');
+        b.className = 'cls-btn' + (activeClass === cid ? ' active' : '');
+        b.innerHTML = `
+          <span class="row"><span class="swatch" style="background:${info.hex}"></span><span>${info.name}</span></span>
+          <span class="row"><span class="tabular" style="color:var(--muted);font-size:11.5px">${pct}</span><span class="kbd">${cid}</span></span>
+        `;
+        b.onclick = () => { activeClass = cid; updateLocalStats(); draw(); };
+        wrap.appendChild(b);
+      }
+    }
+
+    function renderInstanceList() {
+      document.getElementById('inst-count').textContent = instances.length;
+      const wrap = document.getElementById('inst-list');
+      if (instances.length === 0) {
+        wrap.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:6px">Chưa khoanh đối tượng nào. Bấm chuột trái vào 1 cây mía để SAM cắt viền.</div>';
+        return;
+      }
+      wrap.innerHTML = '';
+      instances.slice().reverse().forEach((inst, revIdx) => {
+        const realIdx = instances.length - 1 - revIdx;
+        const info = CLASSES[inst.class_id];
+        const row = document.createElement('div');
+        row.className = 'inst-row';
+        row.innerHTML = `
+          <span class="row"><span class="swatch" style="background:${info.hex}"></span><span>#${realIdx + 1} · ${info.name}</span></span>
+          <button style="color:#fca5a5;font-size:11.5px">Xóa</button>
+        `;
+        row.querySelector('button').onclick = () => {
+          pushUndo();
+          instances.splice(realIdx, 1);
+          // Re-rasterize mask cleanly from remaining instances
+          maskBuf.fill(0);
+          for (const obj of instances) rasterizePolygonsIntoMask(obj.polygons || [], obj.class_id);
+          rebuildMaskCanvas(); draw(); saveCurrentMask();
+        };
+        wrap.appendChild(row);
+      });
+    }
+
+    function renderImageList() {
+      document.getElementById('img-count').textContent = images.length;
+      const wrap = document.getElementById('image-list');
+      wrap.innerHTML = '';
+      images.forEach(item => {
+        const b = document.createElement('button');
+        b.className = 'img-item' + (curImg && curImg.id === item.id ? ' active' : '');
+        b.innerHTML = `
+          <div class="img-title">${item.id}</div>
+          <div class="img-meta tabular"><span>${item.width}×${item.height}</span><span>${item.instances} vùng · ${item.labeled_pct}%</span></div>
+          <div class="prog-bar"><div class="prog-fill" style="width:${item.labeled_pct}%"></div></div>
+        `;
+        b.onclick = () => selectImage(item);
+        wrap.appendChild(b);
+      });
+    }
+
+    async function selectImage(item) {
+      curImg = item;
+      clearDraft(); undoStack = [];
+      renderImageList();
+
+      await new Promise((resolve) => {
+        baseImgEl = new Image();
+        baseImgEl.onload = resolve;
+        baseImgEl.src = item.url + '?t=' + Date.now();
+      });
+      imgW = baseImgEl.naturalWidth; imgH = baseImgEl.naturalHeight;
+      maskBuf = new Uint8Array(imgW * imgH);
+      instances = [];
+
+      // Load saved mask if exists
+      const res = await fetch('/api/mask/' + encodeURIComponent(item.id));
+      const data = await res.json();
+      instances = data.instances || [];
+      if (data.mask_png_b64) {
+        await loadMaskFromB64(data.mask_png_b64);
+      }
+      rebuildMaskCanvas();
+      updateLocalStats();
+      fitToScreen();
+    }
+
+    function loadMaskFromB64(b64) {
+      return new Promise((resolve) => {
+        const im = new Image();
+        im.onload = () => {
+          const tmp = document.createElement('canvas');
+          tmp.width = imgW; tmp.height = imgH;
+          const tctx = tmp.getContext('2d');
+          tctx.drawImage(im, 0, 0, imgW, imgH);
+          const d = tctx.getImageData(0, 0, imgW, imgH).data;
+          for (let i = 0; i < maskBuf.length; i++) maskBuf[i] = Math.min(5, d[i * 4]);
+          resolve();
+        };
+        im.src = 'data:image/png;base64,' + b64;
+      });
+    }
+
+    // ---------- CONTROLS ----------
+    document.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => setTool(b.dataset.tool));
+    document.querySelectorAll('[data-scale]').forEach(b => b.onclick = () => {
+      samScale = Number(b.dataset.scale);
+      document.querySelectorAll('[data-scale]').forEach(x => x.classList.toggle('active', x === b));
+      if (samPoints.length > 0) runSamPreview();
+    });
+    document.getElementById('brush-size').oninput = e => { brushSize = Number(e.target.value); document.getElementById('brush-val').textContent = brushSize + 'px'; };
+    document.getElementById('mask-opacity').oninput = e => { maskOpacity = Number(e.target.value) / 100; document.getElementById('op-val').textContent = e.target.value + '%'; rebuildMaskCanvas(); draw(); };
+    document.getElementById('btn-undo').onclick = doUndo;
+    document.getElementById('btn-toggle-mask').onclick = () => { showMask = !showMask; draw(); };
+    document.getElementById('btn-reset-zoom').onclick = fitToScreen;
+    document.getElementById('btn-commit').onclick = commitDraft;
+    document.getElementById('btn-clear-draft').onclick = clearDraft;
+    document.getElementById('btn-clear-all').onclick = () => {
+      if (!curImg || !maskBuf) return;
+      pushUndo(); maskBuf.fill(0); instances = []; clearDraft();
+      rebuildMaskCanvas(); draw(); saveCurrentMask();
+      showToast('Đã xóa sạch nhãn trên ô ảnh này');
+    };
+
+    document.getElementById('file-upload').onchange = async (e) => {
+      const file = e.target.files[0]; if (!file) return;
+      const fd = new FormData(); fd.append('file', file);
+      showToast('Đang tải lên và trích khung hình...');
+      const res = await fetch('/api/upload', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (res.ok) { showToast(`Đã thêm ${data.added.length} ảnh mới!`); await initImages(data.added[0]); }
+      else showToast(data.detail || 'Lỗi tải file');
+      e.target.value = '';
+    };
+
+    document.getElementById('btn-export').onclick = async () => {
+      const res = await fetch('/api/export', { method: 'POST' });
+      const d = await res.json();
+      if (res.ok) showToast(`Đã xuất ${d.exported_images} ảnh (${d.total_annotations} đối tượng) → exports/`);
+      else showToast('Lỗi xuất dữ liệu');
+    };
+
+    let pollTimer = null;
+    async function pollTrain() {
+      const res = await fetch('/api/train/status');
+      const s = await res.json();
+      document.getElementById('train-box').textContent = s.running
+        ? `${s.status} (${s.step}/${s.total_steps} · loss=${s.loss ?? '...'} · ${s.elapsed_sec}s)`
+        : s.status;
+      const pct = s.total_steps > 0 ? Math.round(s.step / s.total_steps * 100) : 0;
+      document.getElementById('train-prog').style.width = pct + '%';
+      if (!s.running && pollTimer) { clearInterval(pollTimer); pollTimer = null; showToast(s.status); }
+    }
+
+    document.getElementById('btn-train').onclick = async () => {
+      const res = await fetch('/api/train', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ steps: 160 }) });
+      const d = await res.json();
+      showToast(d.message);
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(pollTrain, 1200);
+      pollTrain();
+    };
+
+    document.getElementById('btn-predict-ai').onclick = async () => {
+      if (!curImg) return;
+      showToast('Đang chạy mô hình SegFormer-B2 vừa huấn luyện...');
+      const res = await fetch('/api/predict_model', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ image_id: curImg.id }),
+      });
+      if (!res.ok) { const e = await res.json(); showToast(e.detail || 'Chưa có mô hình'); return; }
+      const d = await res.json();
+      pushUndo();
+      await loadMaskFromB64(d.mask_png_b64);
+      rebuildMaskCanvas(); draw(); updateLocalStats();
+      showToast(`Đã nạp kết quả AI (${d.ms} ms) — bạn có thể dùng Cọ/SAM sửa lại ngay!`);
+    };
+
+    async function initImages(selectFilename = null) {
+      const res = await fetch('/api/images');
+      const data = await res.json();
+      images = data.images || [];
+      document.getElementById('device-badge').textContent = `Thiết bị: ${data.device.toUpperCase()} · SAM + SegFormer-B2`;
+      renderImageList();
+      if (images.length > 0) {
+        const target = selectFilename ? images.find(x => x.filename === selectFilename) : images[0];
+        await selectImage(target || images[0]);
+      }
+    }
+
+    resizeStage();
+    renderClassList();
+    initImages();
+    pollTrain();
+  </script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+path: d:\MADISON\qns-sugarcane-labeler\exports\yolo_seg
+train: images
+val: images
+names:
+  0: stalk_light
+  1: stalk_dark
+  2: dry_leaf
+  3: green_leaf
+  4: background

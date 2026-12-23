@@ -1,0 +1,16 @@
+# Large model checkpoints (>100MB GitHub limit)
+*.pt
+*.pth
+*.onnx
+*.ckpt
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Temporary upload artifacts
+data/_tmp_*
+.DS_Store
+Thumbs.db
