@@ -34,13 +34,38 @@
 
     /* Top Header */
     header {
-      height: 52px; padding: 0 16px; background: var(--panel);
+      height: 52px; padding: 0 12px; background: var(--panel);
       border-bottom: 1px solid var(--border);
-      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
     }
-    .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13.5px; white-space: nowrap; }
+    .brand { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; white-space: nowrap; }
     .dot-live { width: 8px; height: 8px; border-radius: 50%; background: var(--success); flex-shrink: 0; }
-    .toolbar { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; }
+    .user-input {
+      width: 96px; padding: 3px 7px; border-radius: 6px; font-size: 11.5px; font-family: inherit;
+      background: var(--bg); color: var(--text); border: 1px solid var(--border); outline: none;
+    }
+    .user-input:focus { border-color: var(--primary); }
+    .online-pill {
+      padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 500;
+      background: rgba(34, 197, 94, 0.12); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.25);
+      white-space: nowrap;
+    }
+    .editor-tag {
+      display: inline-flex; align-items: center; gap: 4px; width: fit-content;
+      padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 500;
+      background: rgba(245, 158, 11, 0.14); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.28);
+    }
+    .model-card {
+      padding: 7px 9px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 2px; font-size: 11.5px;
+    }
+    .model-card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .model-ver { font-weight: 600; color: var(--text); }
+    .check-row {
+      display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text); cursor: pointer;
+    }
+    .check-row input { accent-color: var(--primary); cursor: pointer; }
+    .toolbar { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
     .tool-group {
       display: flex; align-items: center; gap: 3px; padding: 3px;
       background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
@@ -149,7 +174,9 @@
     <div class="brand">
       <span class="dot-live"></span>
       <span>QNS Labeler</span>
-      <span style="color:var(--muted);font-weight:400;font-size:11.5px" id="device-badge">CUDA · SAM</span>
+      <span style="color:var(--muted);font-weight:400;font-size:11px" id="device-badge">CUDA</span>
+      <input id="user-name" class="user-input" type="text" maxlength="28" placeholder="Tên bạn" title="Tên hiển thị khi gán nhãn nhóm" />
+      <span id="online-badge" class="online-pill tabular" title="Thành viên đang mở công cụ">Online: 1</span>
     </div>
 
     <div class="toolbar">
@@ -228,10 +255,24 @@
       </div>
 
       <div class="sec" style="border-bottom:none;background:rgba(0,0,0,0.18)">
-        <div class="sec-title"><span>4. Xuất dữ liệu &amp; Huấn luyện GPU</span></div>
-        <div id="train-box" style="font-size:11.5px;color:var(--muted)" class="tabular">Chưa huấn luyện</div>
+        <div class="sec-title">
+          <span>4. Model chung &amp; Huấn luyện GPU</span>
+          <button class="btn" style="padding:1px 6px;font-size:11px;color:#fcd34d;display:none" id="btn-rollback" title="Khôi phục phiên bản model ngay trước đó">Quay lại bản cũ</button>
+        </div>
+        <div id="model-info-row" class="model-card tabular">
+          <div class="model-card-top">
+            <span class="model-ver" id="model-ver-label">Chưa có model chung</span>
+            <span style="color:var(--muted);font-size:11px" id="model-size-label">—</span>
+          </div>
+          <div style="color:var(--muted);font-size:11px" id="model-meta-label">Vẽ nhãn rồi bấm Huấn luyện B2</div>
+        </div>
+        <label class="check-row">
+          <input id="chk-continue" type="checkbox" checked />
+          <span>Train tiếp từ model hiện tại (cập nhật chung)</span>
+        </label>
+        <div id="train-box" style="font-size:11.5px;color:var(--muted)" class="tabular">Sẵn sàng huấn luyện</div>
         <div class="prog-bar" style="height:6px"><div id="train-prog" class="prog-fill" style="width:0%;background:var(--primary)"></div></div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:2px">
           <button class="btn btn-outline" style="justify-content:center" id="btn-export">Xuất COCO/YOLO</button>
           <button class="btn btn-primary" style="justify-content:center" id="btn-train">Huấn luyện B2</button>
         </div>
@@ -711,16 +752,110 @@
       });
     }
 
+    // Multi-user client identity (persisted per tab & user name in localStorage)
+    let CLIENT_ID = sessionStorage.getItem('qns_client_id');
+    if (!CLIENT_ID) {
+      CLIENT_ID = 'c_' + Math.random().toString(36).slice(2, 10);
+      sessionStorage.setItem('qns_client_id', CLIENT_ID);
+    }
+    const userNameInput = document.getElementById('user-name');
+    userNameInput.value = localStorage.getItem('qns_user_name') || 'Bảo Dương';
+    function getUserName() {
+      return (userNameInput.value || 'Thành viên').trim().slice(0, 28) || 'Thành viên';
+    }
+    userNameInput.addEventListener('change', () => {
+      localStorage.setItem('qns_user_name', getUserName());
+      sendPresence();
+    });
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+
+    function renderOnlineUsers(users = []) {
+      const el = document.getElementById('online-badge');
+      const count = Math.max(1, users.length);
+      el.textContent = `Online: ${count}`;
+      el.title = users.length ? `Đang online: ${users.join(', ')}` : 'Đang online';
+    }
+
+    function renderModelSummary(m) {
+      if (!m) return;
+      const verEl = document.getElementById('model-ver-label');
+      const sizeEl = document.getElementById('model-size-label');
+      const metaEl = document.getElementById('model-meta-label');
+      const rbBtn = document.getElementById('btn-rollback');
+      const chk = document.getElementById('chk-continue');
+      if (m.has_model) {
+        const lat = m.latest || {};
+        verEl.textContent = `Model chung v${m.version}`;
+        sizeEl.textContent = `${m.size_mb} MB`;
+        const parts = [];
+        if (lat.images_used != null) parts.push(`${lat.images_used} ảnh`);
+        if (lat.trained_by) parts.push(`bởi ${lat.trained_by}`);
+        if (lat.timestamp) parts.push(lat.timestamp);
+        if (lat.loss != null) parts.push(`loss ${lat.loss}`);
+        metaEl.textContent = parts.join(' · ') || 'Sẵn sàng dùng chung';
+        chk.disabled = false;
+      } else {
+        verEl.textContent = 'Chưa có model chung';
+        sizeEl.textContent = '—';
+        metaEl.textContent = 'Vẽ nhãn rồi bấm Huấn luyện B2';
+        chk.disabled = true;
+      }
+      rbBtn.style.display = m.can_rollback ? 'inline-flex' : 'none';
+    }
+
+    async function sendPresence() {
+      try {
+        const res = await fetch('/api/presence', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_id: CLIENT_ID,
+            user: getUserName(),
+            image_id: curImg ? curImg.id : null,
+          }),
+        });
+        if (!res.ok) return;
+        const d = await res.json();
+        renderOnlineUsers(d.online_users || []);
+        const byImg = d.editors_by_image || {};
+        images.forEach(item => { item.editors = byImg[item.id] || []; });
+        renderImageList();
+      } catch (_) {}
+    }
+
+    async function syncImagesQuietly() {
+      try {
+        const res = await fetch('/api/images');
+        if (!res.ok) return;
+        const data = await res.json();
+        const prevId = curImg ? curImg.id : null;
+        images = data.images || [];
+        if (prevId) {
+          const found = images.find(x => x.id === prevId);
+          if (found) curImg = found;
+        }
+        renderOnlineUsers(data.online_users || []);
+        renderModelSummary(data.model);
+        renderImageList();
+      } catch (_) {}
+    }
+
     function renderImageList() {
       document.getElementById('img-count').textContent = images.length;
       const wrap = document.getElementById('image-list');
       wrap.innerHTML = '';
       images.forEach(item => {
+        const others = (item.editors || []).filter(e => e.client_id !== CLIENT_ID);
+        const editorHtml = others.length > 0
+          ? `<div class="editor-tag">Đang vẽ: ${escapeHtml(others.map(o => o.user).join(', '))}</div>`
+          : '';
         const b = document.createElement('button');
         b.className = 'img-item' + (curImg && curImg.id === item.id ? ' active' : '');
         b.innerHTML = `
-          <div class="img-title">${item.id}</div>
+          <div class="img-title">${escapeHtml(item.id)}</div>
           <div class="img-meta tabular"><span>${item.width}×${item.height}</span><span>${item.instances} vùng · ${item.labeled_pct}%</span></div>
+          ${editorHtml}
           <div class="prog-bar"><div class="prog-fill" style="width:${item.labeled_pct}%"></div></div>
         `;
         b.onclick = () => selectImage(item);
@@ -729,9 +864,14 @@
     }
 
     async function selectImage(item) {
+      const others = (item.editors || []).filter(e => e.client_id !== CLIENT_ID);
+      if (others.length > 0) {
+        showToast(`Lưu ý: ${others.map(o => o.user).join(', ')} đang mở ảnh này — tránh vẽ đè cùng lúc!`);
+      }
       curImg = item;
       clearDraft(); undoStack = [];
       renderImageList();
+      sendPresence();
 
       await new Promise((resolve) => {
         baseImgEl = new Image();
@@ -813,16 +953,27 @@
     async function pollTrain() {
       const res = await fetch('/api/train/status');
       const s = await res.json();
+      if (s.model) renderModelSummary(s.model);
       document.getElementById('train-box').textContent = s.running
         ? `${s.status} (${s.step}/${s.total_steps} · loss=${s.loss ?? '...'} · ${s.elapsed_sec}s)`
         : s.status;
       const pct = s.total_steps > 0 ? Math.round(s.step / s.total_steps * 100) : 0;
       document.getElementById('train-prog').style.width = pct + '%';
-      if (!s.running && pollTimer) { clearInterval(pollTimer); pollTimer = null; showToast(s.status); }
+      if (s.running && !pollTimer) {
+        pollTimer = setInterval(pollTrain, 1200);
+      } else if (!s.running && pollTimer) {
+        clearInterval(pollTimer); pollTimer = null;
+        showToast(s.status);
+        syncImagesQuietly();
+      }
     }
 
     document.getElementById('btn-train').onclick = async () => {
-      const res = await fetch('/api/train', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ steps: 160 }) });
+      const cont = document.getElementById('chk-continue').checked;
+      const res = await fetch('/api/train', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ steps: 160, continue_from_existing: cont, trained_by: getUserName() }),
+      });
       const d = await res.json();
       showToast(d.message);
       if (pollTimer) clearInterval(pollTimer);
@@ -830,9 +981,21 @@
       pollTrain();
     };
 
+    document.getElementById('btn-rollback').onclick = async () => {
+      if (!confirm('Khôi phục model chung về phiên bản ngay trước đó?')) return;
+      const res = await fetch('/api/model/rollback', { method: 'POST' });
+      const d = await res.json();
+      if (res.ok) {
+        renderModelSummary(d.model);
+        showToast(`Đã khôi phục về Model chung v${d.model.version}`);
+      } else {
+        showToast(d.detail || 'Không thể khôi phục model');
+      }
+    };
+
     document.getElementById('btn-predict-ai').onclick = async () => {
       if (!curImg) return;
-      showToast('Đang chạy mô hình SegFormer-B2 vừa huấn luyện...');
+      showToast('Đang chạy model SegFormer-B2 chung trên GPU...');
       const res = await fetch('/api/predict_model', {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({ image_id: curImg.id }),
@@ -842,18 +1005,22 @@
       pushUndo();
       await loadMaskFromB64(d.mask_png_b64);
       rebuildMaskCanvas(); draw(); updateLocalStats();
-      showToast(`Đã nạp kết quả AI (${d.ms} ms) — bạn có thể dùng Cọ/SAM sửa lại ngay!`);
+      showToast(`Đã nạp kết quả Model v${d.model_version} (${d.ms} ms) — có thể dùng Cọ/SAM sửa lại ngay!`);
     };
 
     async function initImages(selectFilename = null) {
       const res = await fetch('/api/images');
       const data = await res.json();
       images = data.images || [];
-      document.getElementById('device-badge').textContent = `Thiết bị: ${data.device.toUpperCase()} · SAM + SegFormer-B2`;
+      document.getElementById('device-badge').textContent = data.device.toUpperCase();
+      renderOnlineUsers(data.online_users || []);
+      renderModelSummary(data.model);
       renderImageList();
       if (images.length > 0) {
         const target = selectFilename ? images.find(x => x.filename === selectFilename) : images[0];
         await selectImage(target || images[0]);
+      } else {
+        sendPresence();
       }
     }
 
@@ -861,6 +1028,8 @@
     renderClassList();
     initImages();
     pollTrain();
+    setInterval(sendPresence, 8000);
+    setInterval(syncImagesQuietly, 10000);
   </script>
 </body>
 </html>

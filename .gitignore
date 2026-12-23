@@ -1,8 +1,10 @@
-# Large model checkpoints (>100MB GitHub limit)
+# Large model checkpoints (>100MB GitHub limit) & local model history
 *.pt
 *.pth
 *.onnx
 *.ckpt
+exports/model_versions/
+exports/model_history.json
 
 # Python caches
 __pycache__/

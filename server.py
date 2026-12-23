@@ -4,9 +4,11 @@ import gc
 import json
 import time
 import uuid
+import shutil
 import base64
 import threading
 import random
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -17,7 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from transformers import SamModel, SamProcessor, SegformerModel
@@ -28,12 +30,14 @@ IMG_DIR = DATA_DIR / "images"
 MASK_DIR = DATA_DIR / "masks"
 INST_DIR = DATA_DIR / "instances"
 EXPORT_DIR = ROOT / "exports"
+VERSIONS_DIR = EXPORT_DIR / "model_versions"
 STATIC_DIR = ROOT / "static"
+ACTIVE_CKPT = EXPORT_DIR / "sugarcane_handlabeled_b2.pt"
+HISTORY_FILE = EXPORT_DIR / "model_history.json"
 
-for d in [IMG_DIR, MASK_DIR, INST_DIR, EXPORT_DIR, STATIC_DIR]:
+for d in [IMG_DIR, MASK_DIR, INST_DIR, EXPORT_DIR, VERSIONS_DIR, STATIC_DIR]:
     d.mkdir(parents=True, exist_ok=True)
 
-# Class palette (0 = unlabeled, 1..5 = 5 foreground/bg classes)
 CLASS_INFO = {
     1: {"name": "Thân mía sáng", "key": "stalk_light", "bgr": (248, 189, 56), "hex": "#38bdf8"},
     2: {"name": "Thân mía sẫm", "key": "stalk_dark", "bgr": (246, 130, 59), "hex": "#3b82f6"},
@@ -44,21 +48,68 @@ CLASS_INFO = {
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 gpu_lock = threading.Lock()
+io_lock = threading.Lock()
+presence_lock = threading.Lock()
+
+# Multi-user presence: client_id -> {user, image_id, ts}
+active_editors = {}
+
+# ==================== MODEL VERSIONING ====================
+def load_model_history():
+    if HISTORY_FILE.exists():
+        try:
+            return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    # Seed v1 metadata if checkpoint already exists from previous training
+    if ACTIVE_CKPT.exists():
+        mtime = datetime.fromtimestamp(ACTIVE_CKPT.stat().st_mtime).strftime("%d/%m %H:%M")
+        hist = [{
+            "version": 1,
+            "mode": "initial",
+            "trained_by": "Bảo Dương",
+            "timestamp": mtime,
+            "images_used": len(list(MASK_DIR.glob("*.png"))),
+            "loss": None,
+            "backup_file": None,
+        }]
+        HISTORY_FILE.write_text(json.dumps(hist, ensure_ascii=False, indent=2), encoding="utf-8")
+        return hist
+    return []
+
+def save_model_history(hist):
+    HISTORY_FILE.write_text(json.dumps(hist, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def get_model_summary():
+    hist = load_model_history()
+    has_ckpt = ACTIVE_CKPT.exists()
+    latest = hist[-1] if hist else None
+    backups = sorted(VERSIONS_DIR.glob("v*.pt"))
+    return {
+        "has_model": has_ckpt,
+        "version": latest["version"] if latest else 0,
+        "latest": latest,
+        "history_count": len(hist),
+        "can_rollback": len(backups) > 0,
+        "size_mb": round(ACTIVE_CKPT.stat().st_size / (1024 * 1024), 1) if has_ckpt else 0.0,
+    }
 
 # ==================== LAZY MODEL HOLDERS ====================
 sam_proc = None
 sam_model = None
-emb_cache = {}  # image_id -> (image_embeddings, original_sizes, reshaped_input_sizes)
+emb_cache = {}
 
 train_state = {
     "running": False,
     "step": 0,
     "total_steps": 0,
     "loss": None,
-    "status": "Chưa huấn luyện",
+    "status": "Sẵn sàng huấn luyện",
     "elapsed_sec": 0.0,
     "labeled_images_used": 0,
-    "checkpoint": None,
+    "trained_by": "",
+    "mode": "continue",
+    "checkpoint": str(ACTIVE_CKPT) if ACTIVE_CKPT.exists() else None,
     "error": None,
 }
 
@@ -91,7 +142,6 @@ def get_sam_embedding(image_id: str, pil_img: Image.Image):
     proc, model = load_sam()
     if image_id in emb_cache:
         return emb_cache[image_id]
-    # Keep cache small (max 4 embeddings in VRAM)
     if len(emb_cache) >= 4:
         emb_cache.pop(next(iter(emb_cache)))
     inputs = proc(images=pil_img, return_tensors="pt").to(device)
@@ -102,7 +152,7 @@ def get_sam_embedding(image_id: str, pil_img: Image.Image):
     emb_cache[image_id] = val
     return val
 
-# ==================== SEGFORMER-B2 + STRIP POOLING STUDENT ====================
+# ==================== SEGFORMER-B2 + STRIP POOLING ====================
 class StripPoolingDecoderB2(nn.Module):
     def __init__(self, in_channels=(64, 128, 320, 512), embed_dim=192, num_classes=6):
         super().__init__()
@@ -147,47 +197,28 @@ class SugarcaneSegFormerB2(nn.Module):
         hs = self.encoder(pixel_values=pixel_values, output_hidden_states=True).hidden_states
         return F.interpolate(self.decoder(hs), size=(H, W), mode="bilinear", align_corners=False)
 
-# ==================== SEED STARTER 2K TILES ====================
-def seed_starter_tiles():
-    if any(IMG_DIR.glob("*.jpg")) or any(IMG_DIR.glob("*.png")):
-        return
-    brain = Path(r"C:\Users\OS\.gemini\antigravity\brain\7fbc9006-1430-411c-b4d1-f592fcb94fe9")
-    img2k_path = brain / "browser_sandbox" / "downloads" / "Surveillance_camera_viewing_suga__a421d22c.jpg"
-    kf76_path = brain / "scratch" / "leaf_trash_test" / "keyframes" / "kf_182_t7.6s.jpg"
-    kf58_path = brain / "scratch" / "leaf_trash_test" / "keyframes" / "kf_139_t5.8s.jpg"
-
-    if img2k_path.exists():
-        im = cv2.imread(str(img2k_path))
-        H, W = im.shape[:2]  # 1530 x 2720
-        # 6 crisp 640x512 native-resolution tiles covering the pit & truck unloading zone!
-        tiles = [
-            ("01_2k_vung_loi_tren_phai.jpg", im[900:1380, 1100:1740]),     # Exact zone user highlighted!
-            ("02_2k_ho_mia_giua.jpg",        im[1020:1500, 880:1520]),     # Center pit stalks + green leaves
-            ("03_2k_ho_mia_trai.jpg",        im[940:1420, 560:1200]),      # Left pit + shiny metal + purple stalk
-            ("04_2k_ho_mia_phai.jpg",        im[1020:1500, 1400:2040]),    # Right pit stalks + dry leaves
-            ("05_2k_duoi_xe_tren.jpg",       im[120:600, 880:1520]),       # Rear truck bed whole stalks
-            ("06_2k_toan_canh_ho_900x600.jpg", im[887:1487, 680:1580]),    # Full 900x600 pit crop
-        ]
-        for name, crop in tiles:
-            cv2.imwrite(str(IMG_DIR / name), crop, [cv2.IMWRITE_JPEG_QUALITY, 94])
-
-    if kf76_path.exists():
-        f76 = cv2.imread(str(kf76_path))
-        cv2.imwrite(str(IMG_DIR / "07_video_t7_6s_sau_do.jpg"), f76[260:720, 340:1020], [cv2.IMWRITE_JPEG_QUALITY, 94])
-    if kf58_path.exists():
-        f58 = cv2.imread(str(kf58_path))
-        cv2.imwrite(str(IMG_DIR / "08_video_t5_8s_dang_bung.jpg"), f58[260:720, 340:1020], [cv2.IMWRITE_JPEG_QUALITY, 94])
-
-seed_starter_tiles()
-
 # ==================== FASTAPI APP ====================
-app = FastAPI(title="QNS Sugarcane Smart Labeler & Trainer")
+app = FastAPI(title="QNS Sugarcane Smart Labeler — Team Shared Server")
 
 def list_image_files():
     exts = {".jpg", ".jpeg", ".png", ".webp"}
     return sorted([p for p in IMG_DIR.iterdir() if p.suffix.lower() in exts])
 
-def mask_stats(image_id: str, shape_hw):
+def get_editors_by_image():
+    now = time.time()
+    by_img = {}
+    with presence_lock:
+        stale = [cid for cid, info in active_editors.items() if now - info["ts"] > 22.0]
+        for cid in stale:
+            active_editors.pop(cid, None)
+        for cid, info in active_editors.items():
+            img_id = info.get("image_id")
+            if img_id:
+                by_img.setdefault(img_id, []).append({"client_id": cid, "user": info["user"]})
+        online_users = sorted({info["user"] for info in active_editors.values()})
+    return by_img, online_users
+
+def mask_stats(image_id: str):
     mpath = MASK_DIR / f"{image_id}.png"
     ipath = INST_DIR / f"{image_id}.json"
     n_inst = 0
@@ -214,24 +245,70 @@ def mask_stats(image_id: str, shape_hw):
 def root():
     return FileResponse(str(STATIC_DIR / "index.html"))
 
+class PresenceReq(BaseModel):
+    client_id: str
+    user: str
+    image_id: Optional[str] = None
+
+@app.post("/api/presence")
+def update_presence(req: PresenceReq):
+    user_clean = (req.user or "Thành viên").strip()[:28]
+    with presence_lock:
+        active_editors[req.client_id] = {
+            "user": user_clean,
+            "image_id": req.image_id,
+            "ts": time.time(),
+        }
+    by_img, online_users = get_editors_by_image()
+    return {"ok": True, "online_users": online_users, "editors_by_image": by_img}
+
 @app.get("/api/images")
 def get_images():
+    by_img, online_users = get_editors_by_image()
     items = []
     for p in list_image_files():
         im = cv2.imread(str(p))
         if im is None:
             continue
         h, w = im.shape[:2]
-        st = mask_stats(p.stem, (h, w))
+        st = mask_stats(p.stem)
         items.append({
             "id": p.stem,
             "filename": p.name,
             "width": w,
             "height": h,
             "url": f"/api/image/{p.name}",
+            "editors": by_img.get(p.stem, []),
             **st,
         })
-    return {"images": items, "classes": CLASS_INFO, "device": device}
+    return {
+        "images": items,
+        "classes": CLASS_INFO,
+        "device": device,
+        "online_users": online_users,
+        "model": get_model_summary(),
+    }
+
+@app.get("/api/model/info")
+def get_model_info():
+    return get_model_summary()
+
+@app.post("/api/model/rollback")
+def rollback_model():
+    with gpu_lock:
+        if train_state["running"]:
+            raise HTTPException(409, "Đang huấn luyện, không thể quay lại bản cũ lúc này.")
+        backups = sorted(VERSIONS_DIR.glob("v*.pt"))
+        if not backups:
+            raise HTTPException(400, "Chưa có bản sao lưu trước đó để khôi phục.")
+        prev_ckpt = backups[-1]
+        shutil.copy2(str(prev_ckpt), str(ACTIVE_CKPT))
+        prev_ckpt.unlink(missing_ok=True)
+        hist = load_model_history()
+        if len(hist) > 1:
+            hist.pop()
+            save_model_history(hist)
+    return {"ok": True, "model": get_model_summary()}
 
 @app.get("/api/image/{filename}")
 def serve_image(filename: str):
@@ -245,19 +322,16 @@ def get_mask(image_id: str):
     safe_id = Path(image_id).name
     mpath = MASK_DIR / f"{safe_id}.png"
     ipath = INST_DIR / f"{safe_id}.json"
-    instances = []
-    if ipath.exists():
-        instances = json.loads(ipath.read_text(encoding="utf-8"))
-    mask_b64 = None
-    if mpath.exists():
-        mask_b64 = base64.b64encode(mpath.read_bytes()).decode("ascii")
+    with io_lock:
+        instances = json.loads(ipath.read_text(encoding="utf-8")) if ipath.exists() else []
+        mask_b64 = base64.b64encode(mpath.read_bytes()).decode("ascii") if mpath.exists() else None
     return {"image_id": safe_id, "mask_png_b64": mask_b64, "instances": instances}
 
 class SamPredictReq(BaseModel):
     image_id: str
-    points: List[List[float]]   # [[x, y], ...]
-    labels: List[int]           # [1=positive, 0=negative, ...]
-    scale_idx: int = 0          # 0=finest (individual stalk), 1=medium, 2=large, -1=auto best IoU
+    points: List[List[float]]
+    labels: List[int]
+    scale_idx: int = 0
 
 @app.post("/api/sam/predict")
 def sam_predict(req: SamPredictReq):
@@ -272,12 +346,10 @@ def sam_predict(req: SamPredictReq):
     t0 = time.perf_counter()
     with gpu_lock:
         if train_state["running"]:
-            raise HTTPException(409, "GPU đang bận huấn luyện mô hình, vui lòng đợi xong.")
+            raise HTTPException(409, "GPU đang huấn luyện model chung cho nhóm, vui lòng đợi vài giây.")
         proc, model = load_sam()
         emb, orig_sz, reshaped_sz = get_sam_embedding(safe_id, pil_img)
-        in_pts = [[req.points]]
-        in_lbl = [[req.labels]]
-        pi = proc(images=pil_img, input_points=in_pts, input_labels=in_lbl, return_tensors="pt").to(device)
+        pi = proc(images=pil_img, input_points=[[req.points]], input_labels=[[req.labels]], return_tensors="pt").to(device)
         with torch.no_grad():
             out = model(
                 image_embeddings=emb,
@@ -287,38 +359,26 @@ def sam_predict(req: SamPredictReq):
             )
             masks_up = proc.image_processor.post_process_masks(
                 out.pred_masks.float().cpu(), orig_sz, reshaped_sz
-            )[0][0]  # (3, H, W)
+            )[0][0]
             scores = out.iou_scores.float().cpu()[0][0].numpy()
 
-    # Sort the 3 SAM candidate masks strictly by area ascending so scale_idx=0 is ALWAYS the finest individual stalk!
     cand_masks = [(masks_up[i].numpy() > 0).astype(np.uint8) for i in range(3)]
-    areas = [int(m.sum()) for m in cand_masks]
-    order_by_area = np.argsort(areas)
-    if req.scale_idx < 0:
-        idx = int(np.argmax(scores))
-    else:
-        idx = int(order_by_area[max(0, min(2, req.scale_idx))])
+    order_by_area = np.argsort([int(m.sum()) for m in cand_masks])
+    idx = int(np.argmax(scores)) if req.scale_idx < 0 else int(order_by_area[max(0, min(2, req.scale_idx))])
     mask = cand_masks[idx]
     ms = (time.perf_counter() - t0) * 1000.0
 
-    # Keep only connected components touched by positive clicks (eliminates stray noise blobs!)
     pos_pts = [(int(round(p[0])), int(round(p[1]))) for p, l in zip(req.points, req.labels) if l == 1]
     if pos_pts:
-        num_lbl, lbl_map = cv2.connectedComponents(mask)
-        keep_ids = set()
+        _, lbl_map = cv2.connectedComponents(mask)
         h_m, w_m = mask.shape
-        for px, py in pos_pts:
-            if 0 <= py < h_m and 0 <= px < w_m:
-                lid = int(lbl_map[py, px])
-                if lid > 0:
-                    keep_ids.add(lid)
+        keep_ids = {int(lbl_map[py, px]) for px, py in pos_pts if 0 <= py < h_m and 0 <= px < w_m and int(lbl_map[py, px]) > 0}
         if keep_ids:
             filtered = np.zeros_like(mask)
             for lid in keep_ids:
                 filtered[lbl_map == lid] = 1
             mask = filtered
 
-    # Extract crisp, smooth polygons hugging the stalk boundary
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     polys = []
     for c in cnts:
@@ -339,7 +399,7 @@ def sam_predict(req: SamPredictReq):
 
 class SaveMaskReq(BaseModel):
     image_id: str
-    mask_png_b64: str           # grayscale PNG encoding class IDs 0..5
+    mask_png_b64: str
     instances: List[dict]
 
 @app.post("/api/save_mask")
@@ -350,16 +410,17 @@ def save_mask(req: SaveMaskReq):
     img = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise HTTPException(400, "Invalid mask PNG")
-    if img.ndim == 3:
-        # Take R channel (frontend encodes exact class ID 0..5 into R/G/B)
-        mask = img[:, :, 2] if img.shape[2] >= 3 else img[:, :, 0]
-    else:
-        mask = img
+    mask = (img[:, :, 2] if (img.ndim == 3 and img.shape[2] >= 3) else (img[:, :, 0] if img.ndim == 3 else img))
     mask = np.clip(mask, 0, 5).astype(np.uint8)
-    cv2.imwrite(str(MASK_DIR / f"{safe_id}.png"), mask)
-    (INST_DIR / f"{safe_id}.json").write_text(json.dumps(req.instances, ensure_ascii=False, indent=2), encoding="utf-8")
-    st = mask_stats(safe_id, mask.shape)
-    return {"ok": True, **st}
+
+    with io_lock:
+        tmp_m = MASK_DIR / f"._tmp_{safe_id}.png"
+        cv2.imwrite(str(tmp_m), mask)
+        os.replace(str(tmp_m), str(MASK_DIR / f"{safe_id}.png"))
+        tmp_i = INST_DIR / f"._tmp_{safe_id}.json"
+        tmp_i.write_text(json.dumps(req.instances, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp_i), str(INST_DIR / f"{safe_id}.json"))
+    return {"ok": True, **mask_stats(safe_id)}
 
 @app.post("/api/upload")
 async def upload_media(file: UploadFile = File(...)):
@@ -370,11 +431,9 @@ async def upload_media(file: UploadFile = File(...)):
     if ext in {".jpg", ".jpeg", ".png", ".webp"}:
         stem = f"up_{int(time.time())}_{Path(name).stem[:24]}"
         out_p = IMG_DIR / f"{stem}.jpg"
-        arr = np.frombuffer(content, np.uint8)
-        im = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        im = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
         if im is None:
             raise HTTPException(400, "Không đọc được file ảnh")
-        # Resize only if gigantic (> 1600px) so labeling stays snappy
         h, w = im.shape[:2]
         if w > 1400:
             im = cv2.resize(im, (1400, int(h * 1400 / w)), interpolation=cv2.INTER_AREA)
@@ -385,7 +444,6 @@ async def upload_media(file: UploadFile = File(...)):
         tmp_vid.write_bytes(content)
         cap = cv2.VideoCapture(str(tmp_vid))
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
-        # Extract 6 sharp evenly-spaced frames
         picks = np.linspace(0, max(0, total - 1), min(6, total)).astype(int)
         for k, fidx in enumerate(picks, start=1):
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(fidx))
@@ -434,11 +492,9 @@ def export_dataset():
         exported_count += 1
         cv2.imwrite(str(sem_dir / f"{p.stem}_mask.png"), m)
         cv2.imwrite(str(yolo_img / p.name), im)
-
         coco["images"].append({"id": img_idx, "file_name": p.name, "width": w, "height": h})
         yolo_lines = []
 
-        # Prefer saved instances for crisp per-stalk COCO/YOLO-Seg export; fallback to mask contours
         insts = json.loads(ipath.read_text(encoding="utf-8")) if ipath.exists() else []
         if insts:
             for obj in insts:
@@ -449,15 +505,13 @@ def export_dataset():
                     area = float(cv2.contourArea(pts))
                     if area < 20: continue
                     x0, y0, bw, bh = cv2.boundingRect(pts.astype(np.int32))
-                    seg_flat = [round(float(v), 1) for pt in poly for v in pt]
                     coco["annotations"].append({
                         "id": ann_id, "image_id": img_idx, "category_id": cid,
-                        "segmentation": [seg_flat], "area": round(area, 1),
-                        "bbox": [int(x0), int(y0), int(bw), int(bh)], "iscrowd": 0,
+                        "segmentation": [[round(float(v), 1) for pt in poly for v in pt]],
+                        "area": round(area, 1), "bbox": [int(x0), int(y0), int(bw), int(bh)], "iscrowd": 0,
                     })
                     ann_id += 1
-                    norm = [f"{pt[0]/w:.5f} {pt[1]/h:.5f}" for pt in poly]
-                    yolo_lines.append(f"{cid - 1} " + " ".join(norm))
+                    yolo_lines.append(f"{cid - 1} " + " ".join(f"{pt[0]/w:.5f} {pt[1]/h:.5f}" for pt in poly))
         else:
             for cid in range(1, 6):
                 cnts, _ = cv2.findContours((m == cid).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -467,15 +521,13 @@ def export_dataset():
                     approx = cv2.approxPolyDP(c, 1.5, True).reshape(-1, 2)
                     if len(approx) < 3: continue
                     x0, y0, bw, bh = cv2.boundingRect(approx)
-                    seg_flat = [round(float(v), 1) for pt in approx for v in pt]
                     coco["annotations"].append({
                         "id": ann_id, "image_id": img_idx, "category_id": cid,
-                        "segmentation": [seg_flat], "area": round(area, 1),
-                        "bbox": [int(x0), int(y0), int(bw), int(bh)], "iscrowd": 0,
+                        "segmentation": [[round(float(v), 1) for pt in approx for v in pt]],
+                        "area": round(area, 1), "bbox": [int(x0), int(y0), int(bw), int(bh)], "iscrowd": 0,
                     })
                     ann_id += 1
-                    norm = [f"{pt[0]/w:.5f} {pt[1]/h:.5f}" for pt in approx]
-                    yolo_lines.append(f"{cid - 1} " + " ".join(norm))
+                    yolo_lines.append(f"{cid - 1} " + " ".join(f"{pt[0]/w:.5f} {pt[1]/h:.5f}" for pt in approx))
 
         (yolo_lbl / f"{p.stem}.txt").write_text("\n".join(yolo_lines), encoding="utf-8")
 
@@ -493,52 +545,64 @@ def export_dataset():
         "exported_images": exported_count,
         "total_annotations": ann_id - 1,
         "export_dir": str(EXPORT_DIR),
-        "coco_file": str(coco_path),
     }
 
 class TrainReq(BaseModel):
     steps: int = 160
+    continue_from_existing: bool = True
+    trained_by: str = "Thành viên"
 
-def _train_worker(total_steps: int):
+def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: str):
     global train_state
     t_start = time.perf_counter()
     with gpu_lock:
         try:
             train_state.update({
                 "running": True, "step": 0, "total_steps": total_steps,
-                "loss": None, "status": "Đang nạp dữ liệu đã vẽ tay...", "error": None,
+                "loss": None, "trained_by": trained_by,
+                "mode": "continue" if (continue_from_existing and ACTIVE_CKPT.exists()) else "scratch",
+                "status": "Đang gom toàn bộ nhãn của cả nhóm...", "error": None,
             })
-            # Collect all hand-labeled pairs (at least 5% pixels labeled)
             pairs = []
-            for p in list_image_files():
-                mp = MASK_DIR / f"{p.stem}.png"
-                if not mp.exists(): continue
-                m = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
-                if m is None or (m > 0).mean() < 0.05: continue
-                im = cv2.imread(str(p))
-                pairs.append((im, m))
+            with io_lock:
+                for p in list_image_files():
+                    mp = MASK_DIR / f"{p.stem}.png"
+                    if not mp.exists(): continue
+                    m = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
+                    if m is None or (m > 0).mean() < 0.05: continue
+                    im = cv2.imread(str(p))
+                    pairs.append((im, m))
 
             if len(pairs) == 0:
                 raise RuntimeError("Chưa có ảnh nào được vẽ nhãn (cần vẽ ít nhất 1 ảnh trước khi train).")
 
             train_state["labeled_images_used"] = len(pairs)
-            train_state["status"] = f"Đang tải SegFormer-B2 trên {len(pairs)} ảnh vẽ tay..."
             unload_sam_for_training()
 
             mean_t = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
             std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
 
             model = SugarcaneSegFormerB2(num_classes=6).to(device)
+            resuming = bool(continue_from_existing and ACTIVE_CKPT.exists())
+            if resuming:
+                train_state["status"] = f"Đang nạp model hiện tại để train tiếp trên {len(pairs)} ảnh..."
+                model.load_state_dict(torch.load(str(ACTIVE_CKPT), map_location=device))
+                lr_enc, lr_dec = 6e-5, 3e-4
+            else:
+                train_state["status"] = f"Đang train mới từ đầu trên {len(pairs)} ảnh..."
+                lr_enc, lr_dec = 1.2e-4, 7e-4
+
             opt = torch.optim.AdamW([
-                {"params": model.encoder.parameters(), "lr": 1.2e-4},
-                {"params": model.decoder.parameters(), "lr": 7e-4},
+                {"params": model.encoder.parameters(), "lr": lr_enc},
+                {"params": model.decoder.parameters(), "lr": lr_dec},
             ], weight_decay=1e-2)
-            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=1e-5)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=8e-6)
             scaler = torch.amp.GradScaler("cuda") if device == "cuda" else None
             cls_w = torch.tensor([0.0, 1.8, 2.0, 1.0, 1.3, 1.0], device=device)
 
             model.train()
-            train_state["status"] = "Đang huấn luyện SegFormer-B2 + StripPool..."
+            mode_lbl = "Train tiếp (Fine-tune)" if resuming else "Train mới"
+            train_state["status"] = f"{mode_lbl} trên {len(pairs)} ảnh..."
             for step in range(1, total_steps + 1):
                 imgs_b, masks_b = [], []
                 crop_sz = 448
@@ -565,7 +629,6 @@ def _train_worker(total_steps: int):
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
                     logits = model(xb)
-                    # Ignore class 0 (unlabeled pixels!) so partial masks never corrupt training!
                     ce = F.cross_entropy(logits, yb, weight=cls_w, ignore_index=0)
                     valid = (yb > 0)
                     probs = F.softmax(logits, dim=1)
@@ -588,14 +651,39 @@ def _train_worker(total_steps: int):
                 train_state["loss"] = round(float(loss.item()), 4)
                 train_state["elapsed_sec"] = round(time.perf_counter() - t_start, 1)
 
-            ckpt = EXPORT_DIR / "sugarcane_handlabeled_b2.pt"
-            torch.save(model.state_dict(), str(ckpt))
+            # Backup previous active model before atomically replacing with new version
+            hist = load_model_history()
+            prev_ver = hist[-1]["version"] if hist else 0
+            backup_name = None
+            if ACTIVE_CKPT.exists():
+                backup_name = f"v{prev_ver:03d}_{int(time.time())}.pt"
+                shutil.copy2(str(ACTIVE_CKPT), str(VERSIONS_DIR / backup_name))
+                # Keep max 5 backups to save disk space
+                old_bks = sorted(VERSIONS_DIR.glob("v*.pt"))
+                for ob in old_bks[:-5]:
+                    ob.unlink(missing_ok=True)
+
+            tmp_ckpt = EXPORT_DIR / "._tmp_model.pt"
+            torch.save(model.state_dict(), str(tmp_ckpt))
+            os.replace(str(tmp_ckpt), str(ACTIVE_CKPT))
             del model
             gc.collect()
             if device == "cuda": torch.cuda.empty_cache()
 
-            train_state["checkpoint"] = str(ckpt)
-            train_state["status"] = f"Hoàn tất! Đã lưu mô hình ({train_state['elapsed_sec']}s · loss={train_state['loss']})"
+            new_ver = prev_ver + 1
+            hist.append({
+                "version": new_ver,
+                "mode": "continue" if resuming else "scratch",
+                "trained_by": trained_by,
+                "timestamp": datetime.now().strftime("%d/%m %H:%M"),
+                "images_used": len(pairs),
+                "loss": train_state["loss"],
+                "elapsed_sec": train_state["elapsed_sec"],
+                "backup_file": backup_name,
+            })
+            save_model_history(hist)
+            train_state["checkpoint"] = str(ACTIVE_CKPT)
+            train_state["status"] = f"Đã cập nhật Model v{new_ver} ({len(pairs)} ảnh · loss={train_state['loss']} · {train_state['elapsed_sec']}s)"
         except Exception as e:
             train_state["error"] = str(e)
             train_state["status"] = f"Lỗi: {e}"
@@ -605,23 +693,26 @@ def _train_worker(total_steps: int):
 @app.post("/api/train")
 def start_train(req: TrainReq):
     if train_state["running"]:
-        return {"ok": False, "message": "Đang huấn luyện rồi."}
-    th = threading.Thread(target=_train_worker, args=(max(40, min(400, req.steps)),), daemon=True)
+        return {"ok": False, "message": "Hệ thống đang huấn luyện model chung, vui lòng đợi xong."}
+    th = threading.Thread(
+        target=_train_worker,
+        args=(max(40, min(400, req.steps)), req.continue_from_existing, (req.trained_by or "Thành viên")[:28]),
+        daemon=True,
+    )
     th.start()
-    return {"ok": True, "message": "Đã bắt đầu huấn luyện trên GPU."}
+    return {"ok": True, "message": "Đã bắt đầu huấn luyện model chung trên GPU."}
 
 @app.get("/api/train/status")
 def get_train_status():
-    return train_state
+    return {**train_state, "model": get_model_summary()}
 
 class ModelPredictReq(BaseModel):
     image_id: str
 
 @app.post("/api/predict_model")
 def predict_with_trained_model(req: ModelPredictReq):
-    ckpt = EXPORT_DIR / "sugarcane_handlabeled_b2.pt"
-    if not ckpt.exists():
-        raise HTTPException(400, "Chưa có mô hình đã huấn luyện. Hãy vẽ ít nhất 1 ảnh rồi bấm Huấn luyện trước.")
+    if not ACTIVE_CKPT.exists():
+        raise HTTPException(400, "Chưa có model nào được huấn luyện. Hãy vẽ nhãn rồi bấm Huấn luyện trước.")
     safe_id = Path(req.image_id).name
     matches = [p for p in list_image_files() if p.stem == safe_id]
     if not matches:
@@ -631,12 +722,12 @@ def predict_with_trained_model(req: ModelPredictReq):
 
     with gpu_lock:
         if train_state["running"]:
-            raise HTTPException(409, "GPU đang huấn luyện, vui lòng chờ xong.")
+            raise HTTPException(409, "GPU đang huấn luyện model mới, vui lòng đợi vài giây.")
         unload_sam_for_training()
         mean_t = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
         std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
         model = SugarcaneSegFormerB2(num_classes=6).to(device)
-        model.load_state_dict(torch.load(str(ckpt), map_location=device))
+        model.load_state_dict(torch.load(str(ACTIVE_CKPT), map_location=device))
         model.eval()
 
         nw, nh = int(np.ceil(w0 / 32) * 32), int(np.ceil(h0 / 32) * 32)
@@ -646,7 +737,6 @@ def predict_with_trained_model(req: ModelPredictReq):
         x = (torch.from_numpy(rgb).to(device).permute(2, 0, 1).unsqueeze(0).float() / 255.0 - mean_t) / std_t
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
             logits = model(x)
-            # Only predict classes 1..5
             pred_s = (torch.argmax(logits[:, 1:], dim=1)[0] + 1).byte().cpu().numpy()
         if device == "cuda": torch.cuda.synchronize()
         ms = (time.perf_counter() - t0) * 1000.0
@@ -657,10 +747,12 @@ def predict_with_trained_model(req: ModelPredictReq):
     pred = cv2.resize(pred_s, (w0, h0), interpolation=cv2.INTER_NEAREST)
     ok, buf = cv2.imencode(".png", pred)
     b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-    return {"ok": True, "mask_png_b64": b64, "ms": round(ms, 1)}
+    m_info = get_model_summary()
+    return {"ok": True, "mask_png_b64": b64, "ms": round(ms, 1), "model_version": m_info["version"]}
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8765, log_level="info")
+    # Bind 0.0.0.0 so teammates on office LAN / Tailscale / tunnel can collaborate on this shared GPU server!
+    uvicorn.run(app, host="0.0.0.0", port=8765, log_level="info")

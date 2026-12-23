@@ -1,10 +1,14 @@
-# QNS Sugarcane Smart Labeler (SAM + SegFormer-B2 Studio)
+# QNS Sugarcane Smart Labeler (SAM + SegFormer-B2 Team Studio)
 
-Local interactive labeling & fine-tuning studio for raw sugarcane stalk and leaf-trash segmentation, powered by **SAM (`facebook/sam-vit-base`)** for smart positive/negative click masking and **SegFormer-B2 + Strip Pooling** for real-time GPU training & inference.
+Interactive collaborative labeling & continual fine-tuning studio for raw sugarcane stalk and leaf-trash segmentation, powered by **SAM (`facebook/sam-vit-base`)** for smart positive/negative click masking and **SegFormer-B2 + Strip Pooling** for real-time GPU training & inference.
 
 ## Features
 - **Smart Click SAM (`S`)**: Left-click to select individual sugarcane stalks/leaves, right-click to exclude background gaps/spills, with selectable granularity (`Nhỏ (Cây)` / `Vừa` / `Lớn` / `Tự động`).
 - **Manual Polygon (`P`), Brush (`B`), Eraser (`E`)**, Undo (`Ctrl+Z`), zoom/pan, and mask opacity control.
+- **Shared Team Server Mode (`0.0.0.0:8765`)**:
+  - **Multi-user presence & soft-locks**: Displays online teammates and a `Đang vẽ: <tên>` badge on any tile currently opened by someone else, with live 10-second sidebar sync.
+  - **Continual Shared Training**: When any teammate clicks **Huấn luyện B2** with `Train tiếp từ model hiện tại` enabled, the GPU server fine-tunes from the active shared checkpoint (`exports/sugarcane_handlabeled_b2.pt`) on **all** team-labeled images, then atomically promotes the new version (`v1` → `v2` → `v3`...) so everyone immediately benefits via **Thử AI B2**.
+  - **Version History & 1-Click Rollback**: Automatically backs up the last 5 model checkpoints into `exports/model_versions/` with metadata in `exports/model_history.json` and a `Quay lại bản cũ` button in the UI.
 - **5-Class Sugarcane Schema**:
   1. `stalk_light` — Thân mía sáng
   2. `stalk_dark` — Thân mía sẫm
@@ -13,13 +17,27 @@ Local interactive labeling & fine-tuning studio for raw sugarcane stalk and leaf
   5. `background` — Nền / kim loại
 - **Media Upload**: Supports images (`.jpg`, `.png`, `.webp`) and videos (`.mp4`, `.avi`, `.mkv`, `.mov` — auto-extracts 6 evenly spaced frames).
 - **1-Click Export**: Exports `exports/coco_instances.json`, Ultralytics `exports/yolo_seg/` (`dataset.yaml` + polygon `.txt`), and `exports/semantic_masks/`.
-- **1-Click GPU Training & Live Preview**: Trains **SegFormer-B2 + Strip Pooling** directly on hand-labeled masks and previews predictions (`Thử AI B2`) on unseen tiles.
 
-## Quick Start
+## Quick Start (Host GPU Machine)
 ```bash
 pip install -r requirements.txt
 python server.py
 ```
-Then open http://127.0.0.1:8765 in your browser.
+The server listens on `0.0.0.0:8765`:
+- Localhost: `http://127.0.0.1:8765`
+- Office LAN: `http://<HOST_LAN_IP>:8765`
+- Tailscale VPN: `http://<HOST_TAILSCALE_IP>:8765`
 
-> Note: Trained `.pt` model checkpoints (>100 MB) are excluded via `.gitignore`; click **Huấn luyện B2** in the UI to train and generate `exports/sugarcane_handlabeled_b2.pt` locally on your GPU.
+### Windows Firewall (one-time setup for LAN teammates)
+Run in an Administrator PowerShell on the host machine:
+```powershell
+New-NetFirewallRule -DisplayName "QNS Smart Labeler 8765" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow
+```
+
+### Share over Public Internet (optional, no router config)
+Install `cloudflared` and run:
+```bash
+cloudflared tunnel --url http://127.0.0.1:8765
+```
+
+> Note: Trained `.pt` model checkpoints (>100 MB) and `exports/model_versions/*.pt` backups are excluded via `.gitignore`. Teammates connect directly to the host GPU server URL without needing Python or a local GPU.
