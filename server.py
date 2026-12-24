@@ -194,9 +194,9 @@ def get_sam_embedding(image_id: str, img_path: Path):
     emb_cache[image_id] = val
     return val
 
-# ==================== SEGFORMER-B2 + STRIP POOLING ====================
+# ==================== SEGFORMER-B2 + STRIP POOLING + FULL-RES EDGE SKIP ====================
 class StripPoolingDecoderB2(nn.Module):
-    def __init__(self, in_channels=(64, 128, 320, 512), embed_dim=192, num_classes=NUM_CLASSES):
+    def __init__(self, in_channels=(64, 128, 320, 512), embed_dim=192):
         super().__init__()
         self.projs = nn.ModuleList([
             nn.Sequential(nn.Conv2d(c, embed_dim, 1, bias=False), nn.BatchNorm2d(embed_dim), nn.ReLU(inplace=True))
@@ -209,12 +209,11 @@ class StripPoolingDecoderB2(nn.Module):
         )
         self.conv_h = nn.Conv2d(256, 256, kernel_size=(1, 3), padding=(0, 1), bias=False)
         self.conv_v = nn.Conv2d(256, 256, kernel_size=(3, 1), padding=(1, 0), bias=False)
-        self.out_head = nn.Sequential(
-            nn.Conv2d(512, 192, 3, padding=1, bias=False),
-            nn.BatchNorm2d(192),
+        self.feat_head = nn.Sequential(
+            nn.Conv2d(512, 160, 3, padding=1, bias=False),
+            nn.BatchNorm2d(160),
             nn.ReLU(inplace=True),
             nn.Dropout2d(0.1),
-            nn.Conv2d(192, num_classes, 1),
         )
 
     def forward(self, hs):
@@ -226,7 +225,7 @@ class StripPoolingDecoderB2(nn.Module):
         h, w = thw
         ph = F.interpolate(self.conv_h(F.adaptive_avg_pool2d(x, (h, 1))), size=(h, w), mode="bilinear", align_corners=False)
         pv = F.interpolate(self.conv_v(F.adaptive_avg_pool2d(x, (1, w))), size=(h, w), mode="bilinear", align_corners=False)
-        return self.out_head(torch.cat([x, torch.sigmoid(ph + pv) * x], dim=1))
+        return self.feat_head(torch.cat([x, torch.sigmoid(ph + pv) * x], dim=1))
 
 class SugarcaneSegFormerB2(nn.Module):
     def __init__(self, num_classes=NUM_CLASSES, pretrained=True):
@@ -235,12 +234,50 @@ class SugarcaneSegFormerB2(nn.Module):
             self.encoder = SegformerModel.from_pretrained("nvidia/segformer-b2-finetuned-ade-512-512")
         else:
             self.encoder = SegformerModel(_build_b2_config())
-        self.decoder = StripPoolingDecoderB2((64, 128, 320, 512), embed_dim=192, num_classes=num_classes)
+        self.decoder = StripPoolingDecoderB2((64, 128, 320, 512), embed_dim=192)
+        # Full-Res Detail Skip branches: capture crisp 1/2-res & 1/1-res stalk/leaf boundaries directly from RGB
+        self.stem_full = nn.Sequential(
+            nn.Conv2d(3, 24, 3, padding=1, bias=False),
+            nn.BatchNorm2d(24),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(24, 24, 3, padding=1, bias=False),
+            nn.BatchNorm2d(24),
+            nn.ReLU(inplace=True),
+        )
+        self.stem_half = nn.Sequential(
+            nn.Conv2d(24, 32, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 32, 3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+        )
+        self.refine_half = nn.Sequential(
+            nn.Conv2d(160 + 32, 64, 3, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+        )
+        self.refine_full = nn.Sequential(
+            nn.Conv2d(64 + 24, 48, 3, padding=1, bias=False),
+            nn.BatchNorm2d(48),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(48, num_classes, 1),
+        )
 
     def forward(self, pixel_values):
         H, W = pixel_values.shape[-2:]
         hs = self.encoder(pixel_values=pixel_values, output_hidden_states=True).hidden_states
-        return F.interpolate(self.decoder(hs), size=(H, W), mode="bilinear", align_corners=False)
+        f_q4 = self.decoder(hs)
+        s_full = self.stem_full(pixel_values)
+        s_half = self.stem_half(s_full)
+        f_half = self.refine_half(torch.cat([
+            F.interpolate(f_q4, size=s_half.shape[-2:], mode="bilinear", align_corners=False),
+            s_half,
+        ], dim=1))
+        return self.refine_full(torch.cat([
+            F.interpolate(f_half, size=(H, W), mode="bilinear", align_corners=False),
+            s_full,
+        ], dim=1))
 
 # ==================== FASTAPI APP ====================
 app = FastAPI(title="QNS Sugarcane Smart Labeler — Team Shared Server")
@@ -662,9 +699,9 @@ def _extract_cutouts_and_bgs(pairs):
                 y = int(stats[lid, cv2.CC_STAT_TOP])
                 bw = int(stats[lid, cv2.CC_STAT_WIDTH])
                 bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
-                # Slight 1px erosion avoids concrete border halo when pasting onto dense piles
+                # Preserve full crisp sugarcane stalk rind (no erosion on class 1); gentle 1px trim on thick leaves only
                 sub_m = (lbl_map[y:y+bh, x:x+bw] == lid).astype(np.uint8)
-                if min(bw, bh) >= 12:
+                if cid == 2 and min(bw, bh) >= 16:
                     sub_m = cv2.erode(sub_m, np.ones((3, 3), np.uint8), iterations=1)
                 if sub_m.sum() < 150:
                     continue
@@ -704,14 +741,14 @@ def _make_dense_copypaste_crop(crop_sz: int, cutouts: dict, bg_patches: list):
     if not avail:
         return canvas, mask
 
-    # Realistic pile composition: leaves bed + crisscrossing sugarcane stalks
+    # Realistic pile composition: balanced leaves & crisscrossing sugarcane stalks
     n_items = random.randint(16, 36)
-    base_weights = {1: 0.44, 2: 0.56}
+    base_weights = {1: 0.50, 2: 0.50}
     c_weights = [base_weights[c] for c in avail]
 
-    # Put leaves slightly earlier so stalks naturally lie both over & under leaves
+    # Put leaves slightly earlier so stalks naturally lie both over & under leaves without being swallowed
     chosen = random.choices(avail, weights=c_weights, k=n_items)
-    chosen.sort(key=lambda c: (0 if c == 2 else 1) + random.uniform(0, 1.2))
+    chosen.sort(key=lambda c: (0 if c == 2 else 0.75) + random.uniform(0, 1.0))
 
     for cid in chosen:
         p_bgr, p_m, _ = random.choice(cutouts[cid])
@@ -808,14 +845,21 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                 lr_enc, lr_dec = 1.2e-4, 7e-4
             model = model.to(device)
 
+            head_params = (
+                list(model.decoder.parameters())
+                + list(model.stem_full.parameters())
+                + list(model.stem_half.parameters())
+                + list(model.refine_half.parameters())
+                + list(model.refine_full.parameters())
+            )
             opt = torch.optim.AdamW([
                 {"params": model.encoder.parameters(), "lr": lr_enc},
-                {"params": model.decoder.parameters(), "lr": lr_dec},
+                {"params": head_params, "lr": lr_dec},
             ], weight_decay=1e-2)
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=8e-6)
             scaler = torch.amp.GradScaler("cuda") if device == "cuda" else None
-            # Balanced 3-class weights: 1=Cây mía, 2=Lá mía, 3=Vật khác / nền
-            cls_w = torch.tensor([0.0, 1.30, 1.30, 0.90], device=device)
+            # Slightly prioritize crisp stalk preservation vs leaf bleeding: 1=Cây mía, 2=Lá mía, 3=Vật khác / nền
+            cls_w = torch.tensor([0.0, 1.38, 1.22, 0.90], device=device)
 
             # Low-memory micro-batch=2 x accum=2 (effective batch=4) + reusable buffers
             crop_sz = 384
@@ -868,11 +912,16 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                     yb = torch.from_numpy(yb_np).to(device, non_blocking=True)
                     with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
                         logits = model(xb)
-                        # Focal-modulated Cross-Entropy (gamma=1.5) focuses hard on stalk-vs-dry-leaf boundaries
+                        # Boundary-Weighted Focal Loss (3.5x penalty along 5px class borders so leaves stop bleeding onto stalks)
+                        yb_f = yb.unsqueeze(1).float()
+                        b_max = F.max_pool2d(yb_f, kernel_size=5, stride=1, padding=2)
+                        b_min = -F.max_pool2d(-yb_f, kernel_size=5, stride=1, padding=2)
+                        valid_f = (yb > 0).float()
+                        is_edge = ((b_max != b_min).squeeze(1).float()) * valid_f
+                        edge_w = (1.0 + 2.5 * is_edge) * valid_f
                         ce_raw = F.cross_entropy(logits, yb, weight=cls_w, ignore_index=0, reduction="none")
                         pt = torch.exp(-ce_raw)
-                        valid_f = (yb > 0).float()
-                        focal = (((1.0 - pt) ** 1.5) * ce_raw * valid_f).sum() / valid_f.sum().clamp_min(1.0)
+                        focal = (((1.0 - pt) ** 1.5) * ce_raw * edge_w).sum() / edge_w.sum().clamp_min(1.0)
                         probs = F.softmax(logits, dim=1)
                         oh = F.one_hot(yb.clamp(0, NUM_CLASSES - 1), num_classes=NUM_CLASSES).permute(0, 3, 1, 2).float()
                         vm = valid_f.unsqueeze(1)
@@ -982,6 +1031,29 @@ def _get_b2_model(target_dev: str):
         print(f"[B2] Ready on {target_dev}!", flush=True)
     return b2_model
 
+def _guided_filter_gray(I: np.ndarray, p: np.ndarray, r: int = 4, eps: float = 1.5e-3):
+    """Fast edge-preserving Guided Filter (He et al.) using OpenCV boxFilter (~3ms per channel)."""
+    k = (2 * r + 1, 2 * r + 1)
+    mean_I = cv2.boxFilter(I, cv2.CV_32F, k)
+    mean_p = cv2.boxFilter(p, cv2.CV_32F, k)
+    mean_Ip = cv2.boxFilter(I * p, cv2.CV_32F, k)
+    cov_Ip = mean_Ip - mean_I * mean_p
+    mean_II = cv2.boxFilter(I * I, cv2.CV_32F, k)
+    var_I = mean_II - mean_I * mean_I
+    a = cov_Ip / (var_I + eps)
+    b = mean_p - a * mean_I
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, k)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, k)
+    return mean_a * I + mean_b
+
+def _snap_probs_to_rgb_edges(probs_chw: np.ndarray, rgb_full: np.ndarray):
+    """Refine soft class probabilities so borders snap tightly onto real RGB stalk/leaf edges."""
+    guide = cv2.cvtColor(rgb_full, cv2.COLOR_RGB2GRAY).astype(np.float32) * (1.0 / 255.0)
+    refined = np.empty_like(probs_chw, dtype=np.float32)
+    for c in range(probs_chw.shape[0]):
+        refined[c] = _guided_filter_gray(guide, probs_chw[c].astype(np.float32), r=4, eps=1.5e-3)
+    return (np.argmax(refined, axis=0) + 1).astype(np.uint8)
+
 def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
     h0, w0 = rgb_full.shape[:2]
     model = _get_b2_model(target_dev)
@@ -999,10 +1071,11 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
         x = (torch.from_numpy(inp).permute(2, 0, 1).unsqueeze(0).float() / 255.0 - mean_t) / std_t
         with torch.no_grad():
             logits = model(x)
-            pred_s = (torch.argmax(logits[:, 1:], dim=1)[0] + 1).byte().numpy()
-        pred = cv2.resize(pred_s, (w0, h0), interpolation=cv2.INTER_NEAREST)
+            probs_s = F.softmax(logits[:, 1:], dim=1)[0].numpy()
+        probs_up = np.stack([cv2.resize(probs_s[c], (w0, h0), interpolation=cv2.INTER_LINEAR) for c in range(probs_s.shape[0])])
+        pred = _snap_probs_to_rgb_edges(probs_up, rgb_full)
     else:
-        # Overlapping 448x448 tiled FP16 inference + 3-way Flip TTA (orig + H-flip + V-flip) for crisp edges
+        # Overlapping 448x448 tiled FP16 inference + 3-way Flip TTA + Guided Filter RGB edge snap
         tile_sz = 448
         stride = 384
         acc = torch.zeros((NUM_CLASSES - 1, h0, w0), dtype=torch.float32, device="cuda")
@@ -1033,9 +1106,10 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
                         out_lg = F.interpolate(out_lg, size=(th, tw), mode="bilinear", align_corners=False)
                     acc[:, y0:y1, x0:x1] += out_lg[0]
                     cnt[:, y0:y1, x0:x1] += 1.0
-        pred = (torch.argmax(acc / cnt.clamp_min(1.0), dim=0) + 1).byte().cpu().numpy()
+        probs_np = F.softmax(acc / cnt.clamp_min(1.0), dim=0).cpu().numpy()
         del acc, cnt
         torch.cuda.synchronize()
+        pred = _snap_probs_to_rgb_edges(probs_np, rgb_full)
     ms = (time.perf_counter() - t0) * 1000.0
     return pred, ms
 
