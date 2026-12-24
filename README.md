@@ -9,12 +9,11 @@ Interactive collaborative labeling & continual fine-tuning studio for raw sugarc
   - **Multi-user presence & soft-locks**: Displays online teammates and a `Đang vẽ: <tên>` badge on any tile currently opened by someone else, with live 10-second sidebar sync.
   - **Continual Shared Training**: When any teammate clicks **Huấn luyện B2** with `Train tiếp từ model hiện tại` enabled, the GPU server fine-tunes from the active shared checkpoint (`exports/sugarcane_handlabeled_b2.pt`) on **all** team-labeled images, then atomically promotes the new version (`v1` → `v2` → `v3`...) so everyone immediately benefits via **Thử AI B2**.
   - **Version History & 1-Click Rollback**: Automatically backs up the last 5 model checkpoints into `exports/model_versions/` with metadata in `exports/model_history.json` and a `Quay lại bản cũ` button in the UI.
-- **5-Class Sugarcane Schema**:
-  1. `stalk_light` — Thân mía sáng
-  2. `stalk_dark` — Thân mía sẫm
-  3. `dry_leaf` — Lá khô / bẹ lá
-  4. `green_leaf` — Lá xanh / ngọn
-  5. `background` — Nền / kim loại
+- **3-Class Sugarcane Schema** *(focused for maximum accuracy & live leaf-trash ratio `Lá / (Mía + Lá)`)*:
+  1. `sugarcane` — Cây mía
+  2. `leaf` — Lá mía (lá khô, bẹ lá, lá xanh, ngọn)
+  3. `other` — Vật khác / nền (bê tông, kim loại, khe tối)
+- **Built-in Accuracy Boosters**: 1-click `Tô Vật khác (3)` background fill, automatic **Copy-Paste dense-pile synthesis** (360° rotation, multi-scale `0.3–0.95×`, contact shadows), **Focal-Dice Loss**, and **3-way Flip TTA** during `Thử AI B2`.
 - **Media Upload**: Supports images (`.jpg`, `.png`, `.webp`) and videos (`.mp4`, `.avi`, `.mkv`, `.mov` — auto-extracts 6 evenly spaced frames).
 - **1-Click Export**: Exports `exports/coco_instances.json`, Ultralytics `exports/yolo_seg/` (`dataset.yaml` + polygon `.txt`), and `exports/semantic_masks/`.
 

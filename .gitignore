@@ -4,6 +4,7 @@
 *.onnx
 *.ckpt
 exports/model_versions/
+exports/legacy_5class_models/
 exports/model_history.json
 
 # Python caches

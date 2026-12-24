@@ -232,13 +232,19 @@
     <aside class="sidebar-right">
       <div class="sec">
         <div class="sec-title">
-          <span>1. Lớp nhãn (1–5)</span>
+          <span>1. Lớp nhãn (1–3)</span>
           <span class="row" style="gap:5px;white-space:nowrap">
-            <button class="btn" style="padding:1px 6px;font-size:10.5px;background:var(--bg);border:1px solid var(--border);color:var(--text)" id="btn-fill-bg" title="Tô toàn bộ vùng chưa gán nhãn thành lớp 5 (Nền / kim loại)">Tô Nền (5)</button>
+            <button class="btn" style="padding:1px 6px;font-size:10.5px;background:var(--bg);border:1px solid var(--border);color:var(--text)" id="btn-fill-bg" title="Tô toàn bộ vùng chưa gán nhãn thành lớp 3 (Vật khác / nền)">Tô Vật khác (3)</button>
             <span class="tabular" id="cov-badge">Phủ 0%</span>
           </span>
         </div>
         <div style="display:flex;flex-direction:column;gap:5px" id="class-list"></div>
+        <div class="model-card tabular" style="margin-top:2px">
+          <div class="model-card-top">
+            <span style="color:var(--muted)">Tỷ lệ Lá / (Mía + Lá)</span>
+            <strong id="trash-ratio-val" style="color:var(--warning);font-size:12.5px">—</strong>
+          </div>
+        </div>
       </div>
 
       <div class="sec" id="sam-panel">
@@ -290,11 +296,9 @@
 
   <script>
     const CLASSES = {
-      1: { name: 'Thân mía sáng', hex: '#38bdf8', rgb: [56, 189, 248] },
-      2: { name: 'Thân mía sẫm',  hex: '#3b82f6', rgb: [59, 130, 246] },
-      3: { name: 'Lá khô / bẹ lá', hex: '#f59e0b', rgb: [245, 158, 11] },
-      4: { name: 'Lá xanh / ngọn', hex: '#22c55e', rgb: [34, 197, 94] },
-      5: { name: 'Nền / kim loại', hex: '#64748b', rgb: [100, 116, 139] },
+      1: { name: 'Cây mía',        hex: '#38bdf8', rgb: [56, 189, 248] },
+      2: { name: 'Lá mía',         hex: '#f59e0b', rgb: [245, 158, 11] },
+      3: { name: 'Vật khác / nền', hex: '#64748b', rgb: [100, 116, 139] },
     };
 
     // State
@@ -398,11 +402,11 @@
       // 2. Committed mask overlay
       if (showMask && maskBuf) {
         ctx.drawImage(maskCanvas, 0, 0);
-        // Crisp outlines around committed stalk instances (class 1 & 2)
+        // Crisp outlines around committed stalk instances (class 1)
         ctx.lineWidth = 1.5 / zoom;
         for (const inst of instances) {
-          if (!inst.polygons) continue;
-          ctx.strokeStyle = (inst.class_id === 1 || inst.class_id === 2) ? '#ffffff' : CLASSES[inst.class_id].hex;
+          if (!inst.polygons || !CLASSES[inst.class_id]) continue;
+          ctx.strokeStyle = (inst.class_id === 1) ? '#ffffff' : CLASSES[inst.class_id].hex;
           for (const poly of inst.polygons) {
             if (poly.length < 3) continue;
             ctx.beginPath();
@@ -541,13 +545,17 @@
     function updateLocalStats() {
       if (!maskBuf) return;
       let labeled = 0;
-      const cnt = {1:0, 2:0, 3:0, 4:0, 5:0};
+      const cnt = {1:0, 2:0, 3:0};
       for (let i = 0; i < maskBuf.length; i++) {
         const v = maskBuf[i];
-        if (v > 0) { labeled++; cnt[v]++; }
+        if (v > 0 && cnt[v] !== undefined) { labeled++; cnt[v]++; }
       }
       const pct = (labeled / maskBuf.length * 100).toFixed(1);
       document.getElementById('cov-badge').textContent = `Phủ ${pct}%`;
+      const caneLeaf = cnt[1] + cnt[2];
+      document.getElementById('trash-ratio-val').textContent = caneLeaf > 0
+        ? (cnt[2] / caneLeaf * 100).toFixed(1) + '%'
+        : '—';
       renderClassList(cnt, maskBuf.length);
       renderInstanceList();
     }
@@ -683,7 +691,7 @@
       else if (e.key.toLowerCase() === 'e') setTool('eraser');
       else if (e.key.toLowerCase() === 'h') { showMask = !showMask; draw(); }
       else if (e.key.toLowerCase() === 'r') fitToScreen();
-      else if (['1','2','3','4','5'].includes(e.key)) { activeClass = Number(e.key); updateLocalStats(); draw(); }
+      else if (['1','2','3'].includes(e.key)) { activeClass = Number(e.key); updateLocalStats(); draw(); }
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); doUndo(); }
     });
     window.addEventListener('keyup', e => {
@@ -715,7 +723,7 @@
     function renderClassList(cnt = {}, tot = 1) {
       const wrap = document.getElementById('class-list');
       wrap.innerHTML = '';
-      for (let cid = 1; cid <= 5; cid++) {
+      for (let cid = 1; cid <= 3; cid++) {
         const info = CLASSES[cid];
         const pct = cnt[cid] ? (cnt[cid] / tot * 100).toFixed(1) + '%' : '0%';
         const b = document.createElement('button');
@@ -909,7 +917,7 @@
           const tctx = tmp.getContext('2d');
           tctx.drawImage(im, 0, 0, imgW, imgH);
           const d = tctx.getImageData(0, 0, imgW, imgH).data;
-          for (let i = 0; i < maskBuf.length; i++) maskBuf[i] = Math.min(5, d[i * 4]);
+          for (let i = 0; i < maskBuf.length; i++) maskBuf[i] = Math.min(3, d[i * 4]);
           resolve();
         };
         im.src = 'data:image/png;base64,' + b64;
@@ -941,10 +949,10 @@
       pushUndo();
       let filled = 0;
       for (let i = 0; i < maskBuf.length; i++) {
-        if (maskBuf[i] === 0) { maskBuf[i] = 5; filled++; }
+        if (maskBuf[i] === 0) { maskBuf[i] = 3; filled++; }
       }
       rebuildMaskCanvas(); draw(); saveCurrentMask();
-      showToast(`Đã tô ${Math.round(filled / maskBuf.length * 100)}% vùng trống thành lớp 5 (Nền / kim loại)`);
+      showToast(`Đã tô ${Math.round(filled / maskBuf.length * 100)}% vùng trống thành lớp 3 (Vật khác / nền)`);
     };
 
     document.getElementById('file-upload').onchange = async (e) => {

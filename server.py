@@ -40,12 +40,11 @@ HISTORY_FILE = EXPORT_DIR / "model_history.json"
 for d in [IMG_DIR, MASK_DIR, INST_DIR, EXPORT_DIR, VERSIONS_DIR, STATIC_DIR]:
     d.mkdir(parents=True, exist_ok=True)
 
+NUM_CLASSES = 4  # 0 = chưa gán (ignore), 1 = Cây mía, 2 = Lá mía, 3 = Vật khác / nền
 CLASS_INFO = {
-    1: {"name": "Thân mía sáng", "key": "stalk_light", "bgr": (248, 189, 56), "hex": "#38bdf8"},
-    2: {"name": "Thân mía sẫm", "key": "stalk_dark", "bgr": (246, 130, 59), "hex": "#3b82f6"},
-    3: {"name": "Lá khô / bẹ lá", "key": "dry_leaf", "bgr": (11, 158, 245), "hex": "#f59e0b"},
-    4: {"name": "Lá xanh / ngọn", "key": "green_leaf", "bgr": (94, 197, 34), "hex": "#22c55e"},
-    5: {"name": "Nền / kim loại", "key": "background", "bgr": (139, 116, 100), "hex": "#64748b"},
+    1: {"name": "Cây mía", "key": "sugarcane", "bgr": (248, 189, 56), "hex": "#38bdf8"},
+    2: {"name": "Lá mía", "key": "leaf", "bgr": (11, 158, 245), "hex": "#f59e0b"},
+    3: {"name": "Vật khác / nền", "key": "other", "bgr": (139, 116, 100), "hex": "#64748b"},
 }
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -197,7 +196,7 @@ def get_sam_embedding(image_id: str, img_path: Path):
 
 # ==================== SEGFORMER-B2 + STRIP POOLING ====================
 class StripPoolingDecoderB2(nn.Module):
-    def __init__(self, in_channels=(64, 128, 320, 512), embed_dim=192, num_classes=6):
+    def __init__(self, in_channels=(64, 128, 320, 512), embed_dim=192, num_classes=NUM_CLASSES):
         super().__init__()
         self.projs = nn.ModuleList([
             nn.Sequential(nn.Conv2d(c, embed_dim, 1, bias=False), nn.BatchNorm2d(embed_dim), nn.ReLU(inplace=True))
@@ -230,7 +229,7 @@ class StripPoolingDecoderB2(nn.Module):
         return self.out_head(torch.cat([x, torch.sigmoid(ph + pv) * x], dim=1))
 
 class SugarcaneSegFormerB2(nn.Module):
-    def __init__(self, num_classes=6, pretrained=True):
+    def __init__(self, num_classes=NUM_CLASSES, pretrained=True):
         super().__init__()
         if pretrained:
             self.encoder = SegformerModel.from_pretrained("nvidia/segformer-b2-finetuned-ade-512-512")
@@ -301,7 +300,7 @@ def mask_stats(image_id: str):
         return {"labeled_pct": 0.0, "instances": n_inst, "classes": {}}
     tot = m.size
     labeled = int((m > 0).sum())
-    cls_counts = {str(c): round(float((m == c).sum() / max(1, tot) * 100.0), 1) for c in range(1, 6)}
+    cls_counts = {str(c): round(float((m == c).sum() / max(1, tot) * 100.0), 1) for c in range(1, NUM_CLASSES)}
     res = {
         "labeled_pct": round(labeled / max(1, tot) * 100.0, 1),
         "instances": n_inst,
@@ -491,7 +490,7 @@ def save_mask(req: SaveMaskReq):
     if img is None:
         raise HTTPException(400, "Invalid mask PNG")
     mask = (img[:, :, 2] if (img.ndim == 3 and img.shape[2] >= 3) else (img[:, :, 0] if img.ndim == 3 else img))
-    mask = np.clip(mask, 0, 5).astype(np.uint8)
+    mask = np.clip(mask, 0, NUM_CLASSES - 1).astype(np.uint8)
 
     with io_lock:
         tmp_m = MASK_DIR / f"._tmp_{safe_id}.png"
@@ -593,7 +592,7 @@ def export_dataset():
                     ann_id += 1
                     yolo_lines.append(f"{cid - 1} " + " ".join(f"{pt[0]/w:.5f} {pt[1]/h:.5f}" for pt in poly))
         else:
-            for cid in range(1, 6):
+            for cid in range(1, NUM_CLASSES):
                 cnts, _ = cv2.findContours((m == cid).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 for c in cnts:
                     area = float(cv2.contourArea(c))
@@ -633,15 +632,15 @@ class TrainReq(BaseModel):
     trained_by: str = "Thành viên"
 
 def _extract_cutouts_and_bgs(pairs):
-    """Extract clean isolated foreground cutouts (classes 1..4) and background patches (class 5)
+    """Extract clean isolated foreground cutouts (1=Cây mía, 2=Lá mía) and background patches (3=Vật khác / nền)
     for realistic dense-pile Copy-Paste synthesis."""
-    cutouts = {1: [], 2: [], 3: [], 4: []}
+    cutouts = {1: [], 2: []}
     bg_patches = []
     for im, mk in pairs:
         h, w = im.shape[:2]
-        # Sample clean background patches if class 5 is present
-        if (mk == 5).mean() > 0.25:
-            bg_mask = (mk == 5).astype(np.uint8)
+        # Sample clean background/other patches if class 3 is present
+        if (mk == 3).mean() > 0.25:
+            bg_mask = (mk == 3).astype(np.uint8)
             for _ in range(16):
                 ps = min(256, h, w)
                 y0 = random.randint(0, h - ps)
@@ -650,7 +649,7 @@ def _extract_cutouts_and_bgs(pairs):
                     bg_patches.append(im[y0:y0+ps, x0:x0+ps].copy())
                     if len(bg_patches) >= 12:
                         break
-        for cid in (1, 2, 3, 4):
+        for cid in (1, 2):
             bin_m = (mk == cid).astype(np.uint8)
             if bin_m.sum() < 250:
                 continue
@@ -699,21 +698,20 @@ def _make_dense_copypaste_crop(crop_sz: int, cutouts: dict, bg_patches: list):
     else:
         val = random.randint(25, 95)
         canvas = np.full((crop_sz, crop_sz, 3), val, dtype=np.uint8)
-    mask = np.full((crop_sz, crop_sz), 5, dtype=np.uint8)
+    mask = np.full((crop_sz, crop_sz), 3, dtype=np.uint8)
 
-    avail = [cid for cid in (1, 2, 3, 4) if cutouts[cid]]
+    avail = [cid for cid in (1, 2) if cutouts[cid]]
     if not avail:
         return canvas, mask
 
-    # Realistic pile composition: mostly dry leaves as clutter bed + crisscrossing stalks + scattered green leaves
-    # Base density varies between moderate (showing concrete) and dense (almost full cane pile)
+    # Realistic pile composition: leaves bed + crisscrossing sugarcane stalks
     n_items = random.randint(16, 36)
-    base_weights = {1: 0.22, 2: 0.20, 3: 0.44, 4: 0.14}
+    base_weights = {1: 0.44, 2: 0.56}
     c_weights = [base_weights[c] for c in avail]
 
-    # Put dry leaves slightly earlier so stalks naturally lie both over & under dry leaves
+    # Put leaves slightly earlier so stalks naturally lie both over & under leaves
     chosen = random.choices(avail, weights=c_weights, k=n_items)
-    chosen.sort(key=lambda c: (0 if c == 3 else 1) + random.uniform(0, 1.2))
+    chosen.sort(key=lambda c: (0 if c == 2 else 1) + random.uniform(0, 1.2))
 
     for cid in chosen:
         p_bgr, p_m, _ = random.choice(cutouts[cid])
@@ -781,7 +779,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                 raise RuntimeError("Chưa có ảnh nào được vẽ nhãn (cần vẽ ít nhất 1 ảnh trước khi train).")
 
             cutouts, bg_patches = _extract_cutouts_and_bgs(pairs)
-            n_fg_classes = sum(1 for cid in (1, 2, 3, 4) if cutouts[cid])
+            n_fg_classes = sum(1 for cid in (1, 2) if cutouts[cid])
             n_cutouts = sum(len(v) for v in cutouts.values())
             use_copypaste = (n_fg_classes >= 2 and n_cutouts >= 4)
             print(f"[Train] Pairs={len(pairs)}, cutouts={n_cutouts} across {n_fg_classes} fg classes, copy_paste={use_copypaste}", flush=True)
@@ -797,7 +795,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
 
             resuming = bool(continue_from_existing and ACTIVE_CKPT.exists())
-            model = SugarcaneSegFormerB2(num_classes=6, pretrained=(not resuming))
+            model = SugarcaneSegFormerB2(num_classes=NUM_CLASSES, pretrained=(not resuming))
             if resuming:
                 train_state["status"] = f"Đang nạp model hiện tại để train tiếp trên {len(pairs)} ảnh..."
                 sd = torch.load(str(ACTIVE_CKPT), map_location="cpu", weights_only=True)
@@ -816,8 +814,8 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             ], weight_decay=1e-2)
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=8e-6)
             scaler = torch.amp.GradScaler("cuda") if device == "cuda" else None
-            # Balanced class weights (prevent over-predicting dark stalk vs dry leaf)
-            cls_w = torch.tensor([0.0, 1.35, 1.30, 1.25, 1.45, 0.90], device=device)
+            # Balanced 3-class weights: 1=Cây mía, 2=Lá mía, 3=Vật khác / nền
+            cls_w = torch.tensor([0.0, 1.30, 1.30, 0.90], device=device)
 
             # Low-memory micro-batch=2 x accum=2 (effective batch=4) + reusable buffers
             crop_sz = 384
@@ -876,7 +874,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                         valid_f = (yb > 0).float()
                         focal = (((1.0 - pt) ** 1.5) * ce_raw * valid_f).sum() / valid_f.sum().clamp_min(1.0)
                         probs = F.softmax(logits, dim=1)
-                        oh = F.one_hot(yb.clamp(0, 5), num_classes=6).permute(0, 3, 1, 2).float()
+                        oh = F.one_hot(yb.clamp(0, NUM_CLASSES - 1), num_classes=NUM_CLASSES).permute(0, 3, 1, 2).float()
                         vm = valid_f.unsqueeze(1)
                         inter = (probs[:, 1:] * oh[:, 1:] * vm).sum(dim=(0, 2, 3))
                         denom = (probs[:, 1:] * vm).sum(dim=(0, 2, 3)) + (oh[:, 1:] * vm).sum(dim=(0, 2, 3)) + 1e-5
@@ -970,7 +968,7 @@ def _get_b2_model(target_dev: str):
         unload_b2_model()
         print(f"[B2] Loading checkpoint on {target_dev}...", flush=True)
         sd = torch.load(str(ACTIVE_CKPT), map_location="cpu", weights_only=True)
-        m = SugarcaneSegFormerB2(num_classes=6, pretrained=False)
+        m = SugarcaneSegFormerB2(num_classes=NUM_CLASSES, pretrained=False)
         m.load_state_dict(sd)
         del sd
         if target_dev == "cuda":
@@ -1007,7 +1005,7 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
         # Overlapping 448x448 tiled FP16 inference + 3-way Flip TTA (orig + H-flip + V-flip) for crisp edges
         tile_sz = 448
         stride = 384
-        acc = torch.zeros((5, h0, w0), dtype=torch.float32, device="cuda")
+        acc = torch.zeros((NUM_CLASSES - 1, h0, w0), dtype=torch.float32, device="cuda")
         cnt = torch.zeros((1, h0, w0), dtype=torch.float32, device="cuda")
         ys = _tile_starts(h0, min(tile_sz, h0), stride)
         xs = _tile_starts(w0, min(tile_sz, w0), stride)
