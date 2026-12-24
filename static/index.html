@@ -5,238 +5,224 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>QNS Labeler</title>
   <style>
-    /* Khung sáng, lặng để ảnh mía là thứ nổi nhất. Xanh lá mía chỉ dùng cho thứ đang chọn và nút chính. */
+    /* Token lấy nguyên từ web PoC Camera AI (poc-mia-an-khe/app/src/index.css): khung xám xanh, tờ làm việc trắng, nút chính màu mực. */
+    @font-face { font-family: "IBM Plex Sans"; font-weight: 400; font-display: swap; src: url("/static/fonts/ibm-plex-sans-vietnamese.woff2") format("woff2"); unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB; }
+    @font-face { font-family: "IBM Plex Sans"; font-weight: 400; font-display: swap; src: url("/static/fonts/ibm-plex-sans-latin.woff2") format("woff2"); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+    @font-face { font-family: "IBM Plex Sans"; font-weight: 500; font-display: swap; src: url("/static/fonts/ibm-plex-sans-500-vietnamese.woff2") format("woff2"); unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB; }
+    @font-face { font-family: "IBM Plex Sans"; font-weight: 500; font-display: swap; src: url("/static/fonts/ibm-plex-sans-500-latin.woff2") format("woff2"); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+    @font-face { font-family: "IBM Plex Sans"; font-weight: 600; font-display: swap; src: url("/static/fonts/ibm-plex-sans-600-vietnamese.woff2") format("woff2"); unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB; }
+    @font-face { font-family: "IBM Plex Sans"; font-weight: 600; font-display: swap; src: url("/static/fonts/ibm-plex-sans-600-latin.woff2") format("woff2"); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
     :root {
       color-scheme: light;
-      --panel: #fff; --stage: #e8ebe8; --soft: #f2f5f2; --line: #e1e6e2; --edge: #cfd7d1;
-      --text: #18211c; --muted: #5c6961;
-      --brand: #17704a; --brand-hover: #115a3a; --tint: #e4f2ea; --on-brand: #fff;
-      --danger: #b3341f; --warn: #855600; --warn-bg: #fff2cc;
+      --ground: #f2f4f0; --surface: #ffffff; --raised: #f5f7f4; --active: #e6eae4; --stage: #e6e9e4;
+      --border: #e3e7e1; --rule: #eef1ec; --control: #cbd0c8; --text: #141814; --muted: #5b625a;
+      --md: #1b6c80; --q: #9a6408; --q-bg: #fbf3e2; --q-ink: #6b4504; --bad: #b3372b; --brand: #2f5d46;
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
     [hidden] { display: none !important; }
-    ::selection { background: var(--brand); color: var(--on-brand); }
+    /* Thanh cuộn mảnh, chỉ hiện khi rê vào vùng cuộn được */
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 4px; background: transparent content-box; }
+    :hover::-webkit-scrollbar-thumb { background-color: var(--control); }
+    ::-webkit-scrollbar-thumb:hover { background-color: #9aa198; }
+    @supports not selector(::-webkit-scrollbar) { * { scrollbar-width: thin; scrollbar-color: var(--control) transparent; } }
+    ::selection { background: var(--md); color: #fff; }
+    html, body { position: fixed; inset: 0; overscroll-behavior: none; }
     body {
-      font: 400 12.5px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--panel); color: var(--text); height: 100dvh; overflow: hidden;
-      display: flex; flex-direction: column; font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased;
+      font: 400 12px/1.35 "IBM Plex Sans", system-ui, sans-serif; background: var(--surface); color: var(--text);
+      overflow: hidden; display: flex; flex-direction: column;
+      font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased;
     }
     button, input { font: inherit; color: inherit; }
-    button { cursor: pointer; border: 0; background: none; transition: background-color .15s ease-out, color .15s ease-out; }
-    button:disabled { opacity: .45; cursor: default; }
-    :focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
-    h2 { font-size: 13px; font-weight: 600; white-space: nowrap; }
-    h2 span { font-weight: 400; color: var(--muted); }
-    kbd { font: 500 10.5px/1 ui-monospace, monospace; color: var(--muted); }
-    input[type="checkbox"] { accent-color: var(--brand); width: 14px; height: 14px; flex: none; }
+    button { cursor: pointer; border: 0; background: none; white-space: nowrap; transition: background-color .12s ease-out, color .12s ease-out; }
+    button:disabled { color: #a0a79f; cursor: default; }
+    :focus-visible { outline: 1.5px solid var(--md); outline-offset: -1px; }
+    h2 { font-size: 12px; font-weight: 600; white-space: nowrap; }
+    h2 span { font-weight: 400; color: var(--muted); margin-left: 2px; }
+    kbd { font: inherit; font-size: 11px; color: var(--muted); }
+    input[type="checkbox"] { accent-color: var(--text); width: 12px; height: 12px; flex: none; }
     input[type="range"] { appearance: none; background: none; cursor: pointer; min-width: 0; height: 16px; }
-    input[type="range"]::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: var(--edge); }
-    input[type="range"]::-moz-range-track { height: 3px; border-radius: 2px; background: var(--edge); }
-    input[type="range"]::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; margin-top: -4.5px; border-radius: 50%; background: var(--brand); }
-    input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border: 0; border-radius: 50%; background: var(--brand); }
-    svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    input[type="range"]::-webkit-slider-runnable-track { height: 2px; border-radius: 1px; background: var(--control); }
+    input[type="range"]::-moz-range-track { height: 2px; border-radius: 1px; background: var(--control); }
+    input[type="range"]::-webkit-slider-thumb { appearance: none; width: 10px; height: 10px; margin-top: -4px; border-radius: 50%; border: 1.5px solid var(--text); background: var(--surface); }
+    input[type="range"]::-moz-range-thumb { box-sizing: border-box; width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--text); background: var(--surface); }
+    svg { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
     .muted { color: var(--muted); }
     .grow { flex: 1; min-width: 0; }
-    .row { display: flex; align-items: center; gap: 8px; }
-    .btn {
-      height: 28px; padding: 0 10px; border-radius: 6px; white-space: nowrap;
-      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-      background: var(--panel); box-shadow: inset 0 0 0 1px var(--edge);
-    }
-    .btn:hover:not(:disabled) { background: var(--soft); }
-    .btn:active:not(:disabled) { background: var(--line); }
-    .btn.key { background: var(--brand); color: var(--on-brand); font-weight: 500; box-shadow: none; }
-    .btn.key:hover:not(:disabled) { background: var(--brand-hover); }
-    .btn.key:disabled { background: var(--soft); color: var(--text); box-shadow: inset 0 0 0 1px var(--edge); }
-    .btn.key kbd { color: inherit; }
-    .btn.quiet { padding: 0 8px; background: none; box-shadow: none; }
-    .btn.quiet:hover:not(:disabled) { background: var(--soft); }
-    .btn[aria-pressed="true"], .btn.quiet[aria-pressed="true"]:hover { background: var(--tint); color: var(--brand); font-weight: 500; }
-    .btn.icon { width: 28px; padding: 0; }
-    .danger { color: var(--danger); }
+    .row, .check-row { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+    .check-row { cursor: pointer; }
+    .btn { height: 24px; padding: 0 8px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+    .btn:hover:not(:disabled) { background: var(--raised); }
+    .btn:active:not(:disabled) { background: var(--active); }
+    .btn.line { box-shadow: inset 0 0 0 1px var(--border); }
+    .btn.key:not(:disabled) { background: var(--text); color: #fff; font-weight: 500; box-shadow: none; }
+    .btn.key:hover:not(:disabled) { opacity: .88; }
+    .btn:disabled kbd, .btn.key kbd { color: inherit; }
+    .btn[aria-pressed="true"] { background: var(--active); font-weight: 500; }
+    .btn.icon { width: 24px; padding: 0; }
+    .danger:not(:disabled) { color: var(--bad); }
 
-    header { display: flex; align-items: center; gap: 4px; height: 46px; padding: 0 12px 0 14px; border-bottom: 1px solid var(--line); }
-    .brand { display: flex; align-items: center; gap: 7px; width: 200px; font-weight: 600; font-size: 14px; letter-spacing: -.01em; white-space: nowrap; }
-    .brand svg { width: 19px; height: 19px; color: var(--brand); stroke-width: 2; }
-    .tools { display: flex; gap: 2px; }
-    .tools .btn { box-shadow: none; }
-    .tools .btn.active, .tools .btn.active:hover { background: var(--brand); color: var(--on-brand); font-weight: 500; }
-    .sep { width: 1px; height: 18px; background: var(--line); margin: 0 8px; }
-    #online-badge { color: var(--muted); white-space: nowrap; margin-right: 12px; }
-    #user-name { width: 116px; height: 28px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--edge); background: var(--panel); }
-    #user-name::placeholder { color: var(--muted); }
-
-    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 216px minmax(0, 1fr) 232px; }
-    .side { display: flex; flex-direction: column; min-height: 0; }
-    .side.left { border-right: 1px solid var(--line); }
-    .side.right { border-left: 1px solid var(--line); overflow-y: auto; }
-    .side > section, .side > .group { border-top: 1px solid var(--line); padding: 6px 14px 14px; }
-    .side > .group:first-child { border-top: 0; }
-    .pane-head { display: flex; align-items: center; gap: 4px; height: 34px; flex: none; }
-    .left .pane-head { height: 42px; padding: 0 8px 0 14px; }
-
-    #image-list { flex: 1; overflow-y: auto; padding: 0 8px 8px; display: flex; flex-direction: column; gap: 2px; }
-    .img-item { display: flex; gap: 9px; align-items: center; padding: 5px 6px; border-radius: 7px; text-align: left; flex: none; }
-    .img-item:hover { background: var(--soft); }
-    .img-item.active { background: var(--tint); }
-    .img-item img { width: 44px; height: 32px; object-fit: cover; border-radius: 4px; background: var(--stage); flex: none; }
-    .img-item > div { min-width: 0; flex: 1; }
-    .img-item div div { line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .img-item .img-title { display: flex; }
-    .img-item.active .img-title { font-weight: 600; }
-    .img-title span { overflow: hidden; text-overflow: ellipsis; }
-    .img-meta, .editor { font-size: 11.5px; color: var(--muted); }
-    .img-meta.done { color: var(--brand); }
-    .img-item .editor { color: var(--warn); }
-
-    .center { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-    .stage-wrap { flex: 1; min-height: 0; position: relative; background: var(--stage); overflow: hidden; }
-    .stage-wrap.drop { box-shadow: inset 0 0 0 3px var(--brand); }
-    #stage-canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
-    #editor-warn { position: absolute; top: 10px; left: 10px; right: 10px; width: fit-content; margin: 0 auto; padding: 5px 12px; border-radius: 7px; background: var(--warn-bg); color: #5c3b00; }
-    .status { display: flex; align-items: center; gap: 2px; height: 38px; padding: 0 8px 0 14px; border-top: 1px solid var(--line); }
+    header { display: flex; align-items: center; gap: 6px; height: 38px; padding: 0 10px 0 12px; border-bottom: 1px solid var(--border); flex: none; }
+    .brand { display: flex; align-items: center; gap: 7px; width: 212px; flex: none; font-size: 12.5px; white-space: nowrap; }
+    .brand b { font-weight: 600; }
+    .brand svg { width: 20px; height: 20px; stroke-width: 2.6; }
     #cur-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #save-state { margin: 0 8px; white-space: nowrap; color: var(--muted); }
-    #save-state:empty { margin: 0 4px; }
-    #save-state[data-s="saved"] { color: var(--brand); }
-    #save-state[data-s="error"] { color: var(--danger); }
-    #save-state[data-s="dirty"] { color: var(--warn); }
-    .status label { display: flex; align-items: center; gap: 8px; white-space: nowrap; color: var(--muted); margin: 0 6px 0 8px; }
-    .status input[type=range] { width: 72px; }
-    #tool-hint { padding: 0 6px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #zoom-readout { width: 38px; text-align: center; }
+    #save-state { white-space: nowrap; color: var(--muted); }
+    #save-state[data-s="error"] { color: var(--bad); font-weight: 500; }
+    #save-state[data-s="dirty"] { color: var(--q); font-weight: 500; }
+    #online-badge { color: var(--muted); white-space: nowrap; margin-right: 4px; }
+    #user-name { width: 96px; height: 24px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--border); background: var(--surface); }
+    #user-name::placeholder { color: var(--muted); }
+    .actions { display: flex; gap: 4px; }
 
-    .model { display: grid; gap: 8px; flex: none; }
-    .model.model { padding-top: 12px; }
-    .model .muted, #train-box { font-size: 11.5px; }
-    .model p { text-wrap: pretty; }
-    .actions { display: flex; gap: 6px; margin-right: 6px; }
+    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 224px minmax(0, 1fr) 228px; }
+    .side { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .side.left { border-right: 1px solid var(--border); }
+    .side.right { border-left: 1px solid var(--border); overflow: hidden auto; }
+    .side.right > section { padding: 0 12px 9px; flex: none; }
+    .side.right > section + section { border-top: 1px solid var(--rule); }
+    .pane-head { display: flex; align-items: center; gap: 2px; height: 32px; flex: none; }
+    .left .pane-head { padding: 0 6px 0 12px; }
+    .right .pane-head .btn { margin-right: -8px; }
 
-    #class-list, #inst-list { margin: 0 -8px; }
-    .cls-btn { width: 100%; height: 29px; padding: 0 8px; border-radius: 6px; display: flex; align-items: center; gap: 9px; text-align: left; }
-    .cls-btn:hover { background: var(--soft); }
-    .cls-btn.active { background: color-mix(in srgb, var(--c) 20%, var(--panel)); font-weight: 600; }
-    .cls-btn .muted { font-weight: 400; }
-    .cls-btn.active .muted, .cls-btn.active kbd { color: var(--text); }
-    .cls-btn kbd { width: 17px; height: 17px; display: grid; place-items: center; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--edge); background: var(--panel); }
-    #share { display: flex; gap: 1px; height: 6px; margin: 2px 0 8px; border-radius: 3px; overflow: hidden; background: var(--line); }
-    .ratio { display: flex; align-items: baseline; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
-    .ratio strong { font-size: 20px; font-weight: 600; line-height: 1.2; }
-    .swatch { width: 11px; height: 11px; border-radius: 3px; flex: none; }
-    .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-    .two .btn { padding: 0 4px; }
-    .opts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; flex: none; height: 122px; }
-    .opts .pane-head { margin-bottom: -6px; }
-    .opts .row { height: 28px; }
-    .seg { display: grid; grid-template-columns: 1fr 1fr 1fr 1.35fr; padding: 2px; border-radius: 7px; background: var(--stage); }
-    .seg button { height: 24px; border-radius: 5px; color: var(--muted); font-size: 12px; }
+    #image-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 0 8px 6px; scrollbar-gutter: stable; }
+    .img-item { width: 100%; height: 32px; padding: 0 6px; display: flex; gap: 8px; align-items: center; border-radius: 6px; text-align: left; flex: none; }
+    .img-item:hover { background: var(--raised); }
+    .img-item.active { background: var(--active); font-weight: 500; }
+    .img-item img { width: 32px; height: 24px; object-fit: cover; border-radius: 3px; background: var(--active); flex: none; }
+    .img-title { display: flex; flex: 1; min-width: 0; white-space: nowrap; }
+    .img-title span { overflow: hidden; text-overflow: ellipsis; }
+    .img-meta { font-size: 11px; font-weight: 400; color: var(--muted); flex: none; }
+    .img-meta.editor { max-width: 62px; overflow: hidden; text-overflow: ellipsis; color: var(--q); font-weight: 500; }
+
+    .stage-wrap { min-width: 0; min-height: 0; position: relative; background: var(--stage); overflow: hidden; container-type: inline-size; }
+    .stage-wrap.drop { box-shadow: inset 0 0 0 2px var(--md); }
+    #stage-canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+    #editor-warn { position: absolute; top: 8px; left: 8px; right: 8px; width: fit-content; margin: 0 auto; padding: 4px 10px; border-radius: 6px; background: var(--q-bg); color: var(--q-ink); }
+    .dock { position: absolute; bottom: 8px; left: 50%; translate: -50% 0; display: flex; align-items: center; gap: 1px; max-width: calc(100% - 16px); padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); box-shadow: 0 1px 4px rgb(20 24 20 / .1); }
+    .dock .btn { height: 26px; border-radius: 6px; color: var(--muted); }
+    .dock .btn.icon { width: 26px; }
+    .dock .btn:hover:not(:disabled) { color: var(--text); }
+    .dock .btn:disabled { color: #a0a79f; }
+    .dock .btn.active, .dock .btn.active:hover { background: var(--text); color: #fff; }
+    .sep { width: 1px; height: 16px; margin: 0 4px; background: var(--border); flex: none; }
+    #zoom-readout { width: 34px; text-align: center; }
+    @container (max-width: 700px) { .dock .fold { width: 26px; padding: 0; font-size: 0; gap: 0; } }
+
+    .opts { display: grid; gap: 7px; align-content: start; height: 118px; }
+    .opts .pane-head { margin-bottom: -7px; }
+    .seg { display: grid; grid-template-columns: 1fr 1fr 1fr 1.35fr; padding: 2px; border-radius: 6px; background: var(--active); }
+    .seg button { height: 20px; border-radius: 4px; color: var(--muted); }
     .seg button:hover { color: var(--text); }
-    .seg button.active { background: var(--panel); color: var(--text); font-weight: 500; box-shadow: 0 1px 2px rgb(24 33 28 / .16); }
-    .insts { flex: 1; min-height: 120px; display: flex; flex-direction: column; }
-    #inst-list { flex: 1; overflow-y: auto; margin-bottom: 10px; }
-    .inst-row { display: flex; gap: 9px; padding: 3px 8px; }
-    .inst-row .swatch { margin-top: 7px; background: var(--c); }
-    .inst-row div { display: flex; flex-wrap: wrap; gap: 4px; }
-    .inst-row button { min-width: 27px; height: 25px; padding: 0 5px; border-radius: 5px; background: var(--soft); }
-    .inst-row button:hover { background: color-mix(in srgb, var(--c) 24%, var(--panel)); }
-    .inst-row button[aria-pressed="true"] { background: color-mix(in srgb, var(--c) 34%, var(--panel)); font-weight: 600; box-shadow: inset 0 0 0 1.5px var(--c); }
+    .seg button.active { background: var(--surface); color: var(--text); font-weight: 500; }
+    .two { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .opts .two { grid-template-columns: 1.4fr 1fr; }
+    .two .btn { padding: 0 4px; }
+    #tool-hint { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-    [popover] { padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); box-shadow: 0 10px 30px rgb(24 33 28 / .16); }
-    [popover]:popover-open { display: grid; gap: 12px; }
-    #help-pop { inset: auto 240px 46px auto; width: min(320px, calc(100vw - 16px)); }
-    #help-pop dl { display: grid; grid-template-columns: auto 1fr; gap: 7px 16px; }
-    .check-row { display: flex; gap: 8px; align-items: center; cursor: pointer; }
-    .prog-bar { height: 4px; margin-top: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+    #class-list, #inst-list { margin: 0 -6px; }
+    .cls-btn { width: 100%; height: 26px; padding: 0 6px; border-radius: 5px; display: flex; align-items: center; gap: 8px; text-align: left; }
+    .cls-btn:hover { background: var(--raised); }
+    .cls-btn.active { background: var(--active); font-weight: 500; }
+    .cls-btn kbd { width: 10px; text-align: right; font-weight: 400; }
+    .swatch { width: 9px; height: 9px; border-radius: 2.5px; flex: none; background: var(--c); }
+    .side.right > .leaf { padding: 8px 12px 10px; }
+    .ratio { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+    .ratio strong { font-size: 18px; font-weight: 600; line-height: 1.1; }
+    #cov-badge { font-size: 11px; }
+    #share { display: flex; gap: 1px; height: 4px; border-radius: 2px; overflow: hidden; background: var(--active); }
+    .side.right > .insts { flex: 1 0 150px; min-height: 0; display: flex; flex-direction: column; }
+    #inst-list { flex: 1 1 0; min-height: 60px; overflow-y: auto; margin-bottom: 7px; }
+    #inst-list > p { padding: 0 6px; }
+    .inst-row { display: flex; gap: 5px; padding: 0 0 3px 6px; }
+    .inst-row .swatch { margin-top: 7px; }
+    .inst-row div { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(20px, 1fr)); }
+    .inst-row button { height: 22px; border-radius: 4px; color: var(--muted); }
+    .inst-row button:hover { background: var(--active); color: var(--text); }
+    .inst-row button[aria-pressed="true"] { background: var(--text); color: #fff; }
+
+    .model { display: grid; gap: 4px; }
+    .model .pane-head { margin-bottom: -7px; }
+    #model-size-label, #model-meta-label, #train-box { font-size: 11px; }
+    #model-meta-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #btn-rollback { margin-right: -8px; }
+    .side.right > .model { padding-bottom: 6px; }
+    .prog-bar { height: 3px; border-radius: 2px; background: var(--active); overflow: hidden; }
     #train-prog { height: 100%; width: 0; background: var(--brand); }
 
-    #toast { position: fixed; top: 56px; left: 50%; translate: -50% 0; max-width: calc(100vw - 24px); padding: 7px 14px; border-radius: 7px; background: var(--text); color: #fff; opacity: 0; pointer-events: none; transition: opacity .18s ease-out; z-index: 9; }
+    [popover] { padding: 12px 14px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--text); box-shadow: 0 6px 24px rgb(20 24 20 / .16); }
+    [popover]:popover-open { display: grid; gap: 8px; }
+    #help-pop { inset: auto 0 56px; width: min(290px, calc(100vw - 16px)); margin: 0 auto; }
+    #help-pop dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; }
+    #help-pop kbd { font-size: 12px; font-weight: 500; color: var(--text); }
+    #toast { position: fixed; top: 48px; left: 50%; translate: -50% 0; max-width: calc(100vw - 24px); padding: 6px 12px; border-radius: 6px; background: var(--text); color: #fff; opacity: 0; pointer-events: none; transition: opacity .16s ease-out; z-index: 9; }
     #toast.show { opacity: 1; }
 
-    @media (max-width: 1240px) { #online-badge, #tool-hint { display: none; } .brand { width: 130px; } .sep { margin: 0 2px; } #save-state, #save-state:empty { margin-right: auto; } }
-    @media (max-width: 960px) {
-      .brand { display: none; }
-      header { height: auto; flex-wrap: wrap; padding: 6px 8px; }
-      header .btn { padding: 0 8px; }
-      .actions { gap: 4px; margin-right: 2px; }
-      .workspace { grid-template-columns: 204px minmax(0, 1fr) 212px; }
-      .status { height: auto; flex-wrap: wrap; padding: 4px 8px; }
-    }
+    @media (max-width: 1000px) { #online-badge { display: none; } .brand { width: auto; } .brand b { display: none; } .workspace { grid-template-columns: 172px minmax(0, 1fr) 204px; } }
     @media (max-width: 640px) {
-      .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
+      header { height: auto; flex-wrap: wrap; padding: 6px 10px; }
+      .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) 36dvh; }
       .side.left, .side.right { border: 0; }
-      .tools .btn { padding: 0 8px; }
-      .sep { display: none; }
-      #image-list { flex-direction: row; overflow: auto hidden; }
-      .img-item { width: 158px; }
-      .side.right { max-height: 34dvh; border-top: 1px solid var(--line); }
-      .insts { flex: none; }
-      .model, .actions { display: none; }
-      #help-pop { inset: auto 8px 46px auto; }
+      #image-list { display: flex; overflow: auto hidden; }
+      .img-item { width: 184px; }
+      .side.right { border-top: 1px solid var(--border); }
+      .opts { height: auto; }
+      .side.right > .insts { flex: none; }
     }
     @media (prefers-reduced-motion: reduce) { *, #toast { transition: none; } }
   </style>
 </head>
 <body>
   <header>
-    <span class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 21L10 3M13 21l2-14M19 21l1-10M8 12h2.500M14 14h2"/></svg>QNS Labeler</span>
-    <div class="tools" role="toolbar" aria-label="Công cụ">
-      <button class="btn" data-tool="select" title="Chọn vùng để đổi lớp hoặc xóa (V)"><svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 2-3 6z"/></svg>Chọn</button>
-      <button class="btn" data-tool="sam" title="Bấm vào cây mía để tự cắt viền (S)"><svg viewBox="0 0 24 24"><path d="M10 4l1.6 4.4L16 10l-4.4 1.6L10 16l-1.6-4.4L4 10l4.4-1.6zM18 14l.9 2.1L21 17l-2.1.9L18 20l-.9-2.1L15 17l2.1-.9z"/></svg>SAM</button>
-      <button class="btn" data-tool="poly" title="Chấm từng đỉnh (P)"><svg viewBox="0 0 24 24"><path d="M5 9l8-5 7 7-4 9H7z"/></svg>Đa giác</button>
-      <button class="btn" data-tool="brush" title="Tô trực tiếp (B)"><svg viewBox="0 0 24 24"><path d="M20 4L10 14M10 14c-3-1-5 1-5 3s-1 3-2 3c5 1 9 0 9-3 0-1-1-2-2-3z"/></svg>Cọ</button>
-      <button class="btn" data-tool="eraser" title="Xóa vùng bị lem (E)"><svg viewBox="0 0 24 24"><path d="M9 20l-5-5L14 5l6 6-9 9zM9 10l6 6M9 20h11"/></svg>Tẩy</button>
-    </div>
-    <span class="sep"></span>
-    <button class="btn quiet" id="btn-undo" title="Hoàn tác (Ctrl+Z)"><svg viewBox="0 0 24 24"><path d="M8 5L4 9l4 4M4 9h10a5 5 0 010 10h-4"/></svg>Hoàn tác</button>
-    <button class="btn quiet" id="btn-redo" aria-label="Làm lại" title="Làm lại (Ctrl+Shift+Z)"><svg viewBox="0 0 24 24"><path d="M16 5l4 4-4 4M20 9H10a5 5 0 000 10h4"/></svg>Làm lại</button>
+    <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#2f5d46" stroke="none"/><path d="M10 25c2-7 4-12 10-18M13 19c3-1 6 0 8 2M15 13c-3 0-5 1-6 3" stroke="#e9e2c4"/></svg><b>QNS Labeler</b></div>
+    <span id="cur-name"></span>
+    <span id="save-state" role="status"></span>
+    <button class="btn key" id="btn-save" hidden>Lưu</button>
+    <span class="grow"></span>
     <span class="grow"></span>
     <span id="online-badge"></span>
-    <div class="actions">
-      <button class="btn" id="btn-predict-ai" title="Dùng model chung (SegFormer-B4) tô nhãn cho ảnh đang mở">Thử AI</button>
-      <button class="btn" id="btn-export" title="Xuất COCO/YOLO">Xuất dữ liệu</button>
-      <button class="btn key" id="btn-train" title="Huấn luyện SegFormer-B4">Huấn luyện</button>
-    </div>
     <input id="user-name" type="text" maxlength="28" placeholder="Tên của bạn" aria-label="Tên của bạn, đồng đội sẽ thấy" />
+    <div class="actions">
+      <button class="btn line" id="btn-predict-ai" title="Dùng model chung (SegFormer-B4 + DINOv2) tô nhãn cho ảnh đang mở">Thử AI</button>
+      <button class="btn line" id="btn-export" title="Xuất COCO/YOLO">Xuất dữ liệu</button>
+      <button class="btn key" id="btn-train" title="Huấn luyện SegFormer-B4 + DINOv2">Huấn luyện</button>
+    </div>
   </header>
 
   <div class="workspace">
     <aside class="side left" aria-label="Danh sách ảnh">
       <div class="pane-head">
         <h2 class="grow" id="img-count" title="Số ảnh đã có nhãn / tổng số">Ảnh</h2>
-        <button class="btn quiet" id="btn-filter" aria-pressed="false" title="Chỉ hiện ảnh chưa có nhãn">Chưa nhãn</button>
+        <button class="btn" id="btn-filter" aria-pressed="false" title="Chỉ hiện ảnh chưa có nhãn">Chưa nhãn</button>
         <button class="btn icon" id="btn-upload" aria-label="Tải ảnh hoặc video lên" title="Tải ảnh hoặc video lên, hoặc kéo thả vào khung ảnh"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
         <input id="file-upload" type="file" multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.avi,.mkv,.mov" hidden />
       </div>
       <div id="image-list"></div>
     </aside>
 
-    <main class="center">
-      <div class="stage-wrap" id="stage-wrap">
-        <canvas id="stage-canvas"></canvas>
-        <div id="editor-warn" role="status" hidden></div>
-      </div>
-      <div class="status">
-        <span id="cur-name"></span>
-        <span id="save-state" role="status"></span>
-        <button class="btn key" id="btn-save" hidden>Lưu</button>
-        <span class="grow" id="tool-hint"></span>
-        <button class="btn quiet" id="btn-toggle-mask" title="Ẩn hoặc hiện nhãn (H)">Ẩn nhãn</button>
-        <label>Độ đậm <input id="mask-opacity" type="range" min="0" max="90" value="52" /></label>
-        <button class="btn quiet icon" id="btn-zoom-out" aria-label="Thu nhỏ" title="Thu nhỏ"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+    <main class="stage-wrap" id="stage-wrap">
+      <canvas id="stage-canvas"></canvas>
+      <div id="editor-warn" role="status" hidden></div>
+      <div class="dock" role="toolbar" aria-label="Công cụ và thu phóng">
+        <button class="btn fold" data-tool="select" title="Chọn vùng để đổi lớp hoặc xóa (V)"><svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 2-3 6z"/></svg>Chọn</button>
+        <button class="btn fold" data-tool="sam" title="Bấm vào cây mía để tự cắt viền (S)"><svg viewBox="0 0 24 24"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M12 9v6M9 12h6"/></svg>SAM</button>
+        <button class="btn fold" data-tool="poly" title="Chấm từng đỉnh (P)"><svg viewBox="0 0 24 24"><path d="M5 9l8-5 7 7-4 9H7z"/></svg>Đa giác</button>
+        <button class="btn fold" data-tool="brush" title="Tô trực tiếp (B)"><svg viewBox="0 0 24 24"><path d="M20 4L10 14M10 14c-3-1-5 1-5 3s-1 3-2 3c5 1 9 0 9-3 0-1-1-2-2-3z"/></svg>Cọ</button>
+        <button class="btn fold" data-tool="eraser" title="Xóa vùng bị lem (E)"><svg viewBox="0 0 24 24"><path d="M9 20l-5-5L14 5l6 6-9 9zM9 10l6 6M9 20h11"/></svg>Tẩy</button>
+        <span class="sep"></span>
+        <button class="btn fold" id="btn-undo" aria-label="Hoàn tác" title="Hoàn tác (Ctrl+Z)"><svg viewBox="0 0 24 24"><path d="M8 5L4 9l4 4M4 9h10a5 5 0 010 10h-4"/></svg>Hoàn tác</button>
+        <button class="btn fold" id="btn-redo" aria-label="Làm lại" title="Làm lại (Ctrl+Shift+Z)"><svg viewBox="0 0 24 24"><path d="M16 5l4 4-4 4M20 9H10a5 5 0 000 10h4"/></svg>Làm lại</button>
+        <span class="sep"></span>
+        <button class="btn icon" id="btn-zoom-out" aria-label="Thu nhỏ" title="Thu nhỏ"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
         <span id="zoom-readout">100%</span>
-        <button class="btn quiet icon" id="btn-zoom-in" aria-label="Phóng to" title="Phóng to"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>
-        <button class="btn quiet" id="btn-reset-zoom" title="Khớp ảnh vào khung (R)">Khớp</button>
-        <button class="btn quiet icon" popovertarget="help-pop" aria-label="Phím tắt" title="Phím tắt"><svg viewBox="0 0 24 24"><path d="M3 7h18v10H3zM7 10.500h.01M11 10.500h.01M15 10.500h.01M8 14h8"/></svg></button>
+        <button class="btn icon" id="btn-zoom-in" aria-label="Phóng to" title="Phóng to"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>
+        <button class="btn" id="btn-reset-zoom" title="Khớp ảnh vào khung (R)">Khớp</button>
+        <span class="sep"></span>
+        <button class="btn icon" aria-label="Phím tắt" title="Phím tắt" popovertarget="help-pop"><svg viewBox="0 0 24 24"><path d="M3 7h18v10H3zM7 10.500h.01M11 10.500h.01M15 10.500h.01M8 14h8"/></svg></button>
       </div>
     </main>
 
-    <aside class="side right" aria-label="Lớp nhãn và vùng đã khoanh">
-      <div class="group">
-        <div class="pane-head"><h2 class="grow">Lớp nhãn</h2><span class="muted" id="cov-badge"></span></div>
-        <div id="share" aria-hidden="true"></div>
-        <div id="class-list"></div>
-        <p class="ratio" title="Lá mía ÷ (Cây mía + Lá mía), tính theo diện tích đã tô nhãn"><span class="grow">Tỷ lệ lá</span><strong id="trash-ratio-val">—</strong></p>
-      </div>
+    <aside class="side right" aria-label="Công cụ, lớp nhãn và vùng đã khoanh">
       <section class="opts">
         <div class="pane-head"><h2 class="grow" id="opt-title"></h2><span class="muted" id="sam-score"></span></div>
         <div class="seg" data-for="sam" role="group" aria-label="Cỡ vùng SAM cắt">
@@ -244,28 +230,37 @@
         </div>
         <label class="row" data-for="brush eraser">Cỡ <input class="grow" id="brush-size" type="range" min="4" max="50" value="14" title="Phím [ và ]" /><span id="brush-val"></span></label>
         <label class="check-row" data-for="brush"><input id="only-empty" type="checkbox" />Chỉ tô chỗ trống</label>
-        <p class="muted" data-for="select" id="sel-name"></p>
-        <button class="btn danger" data-for="select" id="btn-del-sel">Xóa vùng này <kbd>Del</kbd></button>
+        <p data-for="select" id="sel-name"></p>
+        <button class="btn line danger" data-for="select" id="btn-del-sel">Xóa vùng này <kbd>Del</kbd></button>
         <div class="two" data-for="sam poly">
-          <button class="btn key" id="btn-commit" title="Lưu vùng (Enter)">Lưu vùng <kbd>↵</kbd></button>
-          <button class="btn" id="btn-clear-draft">Hủy <kbd>Esc</kbd></button>
+          <button class="btn line key" id="btn-commit" title="Lưu vùng (Enter)">Lưu vùng <kbd>Enter</kbd></button>
+          <button class="btn line" id="btn-clear-draft">Hủy <kbd>Esc</kbd></button>
         </div>
+        <p class="muted" id="tool-hint"></p>
+      </section>
+      <section>
+        <div class="pane-head"><h2 class="grow">Lớp nhãn</h2><button class="btn" id="btn-toggle-mask" title="Ẩn hoặc hiện nhãn (H)">Ẩn nhãn</button></div>
+        <div id="class-list"></div>
+        <label class="row" style="margin-top:3px">Độ đậm <input class="grow" id="mask-opacity" type="range" min="0" max="90" value="28" /></label>
+      </section>
+      <section class="leaf">
+        <p class="ratio" title="Lá mía ÷ (Cây mía + Lá mía), tính theo diện tích đã tô nhãn"><span>Tỷ lệ lá</span><span class="grow muted" id="cov-badge"></span><strong id="trash-ratio-val">—</strong></p>
+        <div id="share" aria-hidden="true"></div>
       </section>
       <section class="insts">
         <div class="pane-head"><h2 class="grow">Vùng đã khoanh <span id="inst-count">0</span></h2></div>
         <div id="inst-list"></div>
         <div class="two">
-          <button class="btn" id="btn-fill" title="Tô mọi chỗ chưa có nhãn thành Vật khác / nền, không đè nhãn đã có">Tô nền còn lại</button>
-          <button class="btn danger" id="btn-clear-all">Xóa hết nhãn</button>
+          <button class="btn line" id="btn-fill" title="Tô mọi chỗ chưa có nhãn thành Vật khác / nền, không đè nhãn đã có">Tô nền còn lại</button>
+          <button class="btn line danger" id="btn-clear-all">Xóa hết nhãn</button>
         </div>
       </section>
       <section class="model">
-        <div class="row"><h2 class="grow" id="model-ver-label">Chưa có model chung</h2><span class="muted" id="model-size-label"></span></div>
+        <div class="pane-head"><h2 class="grow" id="model-ver-label">Chưa có model chung</h2><span class="muted" id="model-size-label"></span></div>
         <p class="muted" id="model-meta-label"></p>
         <p id="train-box" hidden></p>
         <div class="prog-bar" id="train-bar" hidden><div id="train-prog"></div></div>
-        <label class="check-row"><input id="chk-continue" type="checkbox" checked /><span>Train tiếp từ model này</span></label>
-        <button class="btn" id="btn-rollback" hidden>Quay lại bản cũ</button>
+        <div class="row"><label class="check-row grow"><input id="chk-continue" type="checkbox" checked /><span>Học tiếp bản này</span></label><button class="btn" id="btn-rollback" hidden>Về bản cũ</button></div>
       </section>
     </aside>
   </div>
@@ -289,9 +284,9 @@
 
   <script>
     const CLASSES = {
-      1: { name: 'Cây mía',        hex: '#1fb6ff', rgb: [31, 182, 255] },
-      2: { name: 'Lá mía',         hex: '#ff9a1f', rgb: [255, 154, 31] },
-      3: { name: 'Vật khác / nền', hex: '#a3b1c6', rgb: [163, 177, 198] },
+      1: { name: 'Cây mía',        hex: '#1ea7e8', rgb: [30, 167, 232] },
+      2: { name: 'Lá mía',         hex: '#f5b301', rgb: [245, 179, 1] },
+      3: { name: 'Vật khác / nền', hex: '#a3aaa6', rgb: [205, 212, 208] },
     };
 
     // State
@@ -310,7 +305,7 @@
     let activeClass = 1;
     let samScale = 0;
     let brushSize = 14;
-    let maskOpacity = 0.52;
+    let maskOpacity = 0.28;
     let showMask = true;
 
     // Viewport transform
@@ -348,10 +343,10 @@
 
     function fitToScreen() {
       if (!imgW || !imgH) return;
-      const pad = 12, left = 12;
-      zoom = Math.min((cw - left - pad) / imgW, (ch - pad * 2) / imgH, 3);
-      panX = left + (cw - left - pad - imgW * zoom) / 2;
-      panY = (ch - imgH * zoom) / 2;
+      const pad = 8, dock = 42;
+      zoom = Math.min((cw - pad * 2) / imgW, (ch - pad * 2 - dock) / imgH, 3);
+      panX = (cw - imgW * zoom) / 2;
+      panY = (ch - dock - imgH * zoom) / 2;
       fitted = true;
       document.getElementById('zoom-readout').textContent = Math.round(zoom * 100) + '%';
       draw();
@@ -374,6 +369,44 @@
       };
     }
 
+    // Đi dọc mép pixel của từng lớp, làm mượt rồi gom thành Path2D (nét luôn sắc ở mọi mức zoom)
+    let contours = {};
+    function traceContours() {
+      contours = {};
+      const W = imgW + 1, step = [1, W, -1, -W];
+      for (const cid of Object.keys(CLASSES).map(Number)) {
+        const at = (x, y) => x >= 0 && y >= 0 && x < imgW && y < imgH && maskBuf[y * imgW + x] === cid;
+        const dirs = new Uint8Array(W * (imgH + 1)); // bit d: mép đi ra theo hướng phải, xuống, trái, lên
+        for (let y = 0, i = 0; y < imgH; y++) for (let x = 0; x < imgW; x++, i++) {
+          if (maskBuf[i] !== cid) continue;
+          const v = y * W + x;
+          if (!at(x, y - 1)) dirs[v] |= 1;
+          if (!at(x + 1, y)) dirs[v + 1] |= 2;
+          if (!at(x, y + 1)) dirs[v + W + 1] |= 4;
+          if (!at(x - 1, y)) dirs[v + W] |= 8;
+        }
+        const path = new Path2D();
+        for (let start = 0; start < dirs.length; start++) while (dirs[start]) {
+          const pts = [];
+          let v = start, d = Math.log2(dirs[v] & -dirs[v]);
+          do {
+            dirs[v] &= ~(1 << d);
+            pts.push(v);
+            v += step[d];
+            d = [(d + 1) % 4, d, (d + 3) % 4].find(k => dirs[v] >> k & 1);
+          } while (d !== undefined);
+          const n = pts.length, half = n < 16 ? 1 : 3;
+          for (let i = 0; i < n; i += 2) {
+            let sx = 0, sy = 0;
+            for (let k = -half; k <= half; k++) { const q = pts[(i + k + n) % n]; sx += q % W; sy += Math.floor(q / W); }
+            path[i ? 'lineTo' : 'moveTo'](sx / (half * 2 + 1), sy / (half * 2 + 1));
+          }
+          path.closePath();
+        }
+        contours[cid] = path;
+      }
+    }
+
     function rebuildMaskCanvas() {
       if (!maskBuf || !imgW || !imgH) return;
       maskCanvas.width = imgW; maskCanvas.height = imgH;
@@ -389,6 +422,7 @@
         }
       }
       maskCtx.putImageData(imgData, 0, 0);
+      traceContours();
     }
 
     function draw() {
@@ -407,26 +441,27 @@
       // 2. Committed mask overlay
       if (showMask && maskBuf) {
         ctx.drawImage(maskCanvas, 0, 0);
-        // Crisp outlines around committed stalk instances (class 1)
-        for (const inst of instances) {
-          ctx.lineWidth = (inst.id === selId ? 2.5 : inst === hoverInst ? 2.5 : 1) / zoom;
-          if (!inst.polygons || !CLASSES[inst.class_id]) continue;
-          ctx.strokeStyle = inst.class_id === 1 ? '#ffffff' : CLASSES[inst.class_id].hex;
-          for (const poly of inst.polygons) {
-            if (poly.length < 3) continue;
-            ctx.beginPath();
-            ctx.moveTo(poly[0][0], poly[0][1]);
-            for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1]);
-            ctx.closePath();
-            ctx.stroke();
-          }
+        for (const cid of [3, 2, 1]) {
+          if (!contours[cid]) continue;
+          ctx.strokeStyle = `rgb(${CLASSES[cid].rgb})`;
+          ctx.lineWidth = (cid === 3 ? 1 : 2) / zoom;
+          ctx.stroke(contours[cid]);
+        }
+        const picked = hoverInst || instances.find(x => x.id === selId);
+        for (const poly of picked?.polygons || []) {
+          if (poly.length < 3) continue;
+          ctx.beginPath();
+          poly.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+          ctx.closePath();
+          ctx.lineWidth = 5 / zoom; ctx.strokeStyle = '#141512'; ctx.stroke();
+          ctx.lineWidth = 2.5 / zoom; ctx.strokeStyle = '#ffffff'; ctx.stroke();
         }
       }
 
       // 3. Live SAM preview polygons
       if (samPolys.length > 0) {
         const rgb = CLASSES[activeClass].rgb;
-        ctx.fillStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.48)`;
+        ctx.fillStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.35)`;
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 2.0 / zoom;
         for (const poly of samPolys) {
@@ -674,7 +709,7 @@
         if (v > 0 && cnt[v] !== undefined) { labeled++; cnt[v]++; }
       }
       const pct = (labeled / maskBuf.length * 100).toFixed(1);
-      document.getElementById('cov-badge').textContent = `Đã phủ ${pct}%`;
+      document.getElementById('cov-badge').textContent = `đã tô ${pct}%`;
       const caneLeaf = cnt[1] + cnt[2];
       document.getElementById('trash-ratio-val').textContent = caneLeaf > 0 ? (cnt[2] / caneLeaf * 100).toFixed(1) + '%' : '—';
       renderClassList(cnt, maskBuf.length);
@@ -857,10 +892,10 @@
       document.querySelectorAll('[data-for]').forEach(el => { el.hidden = !el.dataset.for.split(' ').includes(t); });
       document.getElementById('opt-title').textContent = { select: 'Vùng đang chọn', sam: 'Cỡ vùng SAM', poly: 'Đa giác', brush: 'Cọ', eraser: 'Tẩy' }[t];
       document.getElementById('tool-hint').textContent = {
-        select: 'Bấm vào một vùng, rồi bấm 1–3 để đổi lớp',
-        sam: 'Chuột trái chọn cây mía, chuột phải loại khe nền',
-        poly: 'Chuột trái chấm đỉnh, chuột phải lùi một đỉnh, nhấp đúp để khép',
-        brush: 'Giữ chuột trái để tô theo lớp đang chọn',
+        select: 'Bấm một vùng, rồi 1–3 để đổi lớp',
+        sam: 'Trái: chọn mía. Phải: loại khe nền',
+        poly: 'Trái: chấm. Phải: lùi. Nhấp đúp: khép',
+        brush: 'Giữ chuột trái để tô lớp đang chọn',
         eraser: 'Giữ chuột trái để xóa vùng bị lem',
       }[t];
       draw();
@@ -879,8 +914,8 @@
         b.className = 'cls-btn' + (activeClass === cid ? ' active' : '');
         b.style.cssText = `--c:${info.hex}`;
         b.innerHTML = `
-          <span class="swatch" style="background:${info.hex}"></span><span class="grow">${info.name}</span>
-          <span class="muted">${pct}</span><kbd>${cid}</kbd>
+          <span class="swatch"></span><span class="grow">${info.name}</span>
+          <span>${pct}</span><kbd>${cid}</kbd>
         `;
         b.onclick = () => pickClass(cid);
         wrap.appendChild(b);
@@ -892,7 +927,7 @@
       document.getElementById('inst-count').textContent = instances.length;
       const wrap = document.getElementById('inst-list');
       if (instances.length === 0) {
-        wrap.innerHTML = `<p class="muted" style="padding:0 8px">${hasMask
+        wrap.innerHTML = `<p class="muted">${hasMask
           ? 'Ảnh đã tô nhãn nhưng không có vùng khoanh riêng.'
           : 'Chưa có vùng nào. Bấm chuột trái vào một cây mía để SAM cắt viền.'}</p>`;
         return;
@@ -904,7 +939,7 @@
         const row = document.createElement('div');
         row.className = 'inst-row';
         row.style.setProperty('--c', info.hex);
-        row.innerHTML = '<span class="swatch"></span><div></div>';
+        row.innerHTML = `<span class="swatch" title="${info.name}"></span><div></div>`;
         for (const [inst, n] of list) {
           const b = document.createElement('button');
           b.textContent = n;
@@ -955,15 +990,14 @@
       const chk = document.getElementById('chk-continue');
       if (m.has_model) {
         const lat = m.latest || {};
-        const eng = m.engine || 'SegFormer-B4';
-        verEl.textContent = `${eng} · v${m.version}`;
+        verEl.textContent = `${m.engine || 'SegFormer-B4'} v${m.version}`;
         sizeEl.textContent = `${m.size_mb} MB`;
         const parts = [];
         if (lat.images_used != null) parts.push(`${lat.images_used} ảnh`);
-        if (lat.trained_by) parts.push(`bởi ${lat.trained_by}`);
-        if (lat.timestamp) parts.push(lat.timestamp.replace(/[- ]/g, c => c === ' ' ? '\u00a0' : '\u2011'));
+        if (lat.timestamp) parts.push(lat.timestamp.slice(0, 10));
         if (lat.loss != null) parts.push(`loss ${lat.loss}`);
-        metaEl.textContent = parts.join(' · ') || 'Sẵn sàng dùng chung';
+        metaEl.textContent = parts.join(', ') || 'Sẵn sàng dùng chung';
+        metaEl.title = [lat.trained_by && `Người huấn luyện: ${lat.trained_by}`, lat.timestamp].filter(Boolean).join(', ');
         chk.disabled = false;
       } else {
         verEl.textContent = 'Chưa có model chung';
@@ -1033,13 +1067,10 @@
       const html = visibleImages().map(item => {
         const others = othersOn(item);
         const active = curImg && curImg.id === item.id;
-        return `<button class="img-item${active ? ' active' : ''}" data-id="${escapeHtml(item.id)}" title="${escapeHtml(item.id)}, ${item.width}×${item.height}"${active ? ' aria-current="true"' : ''}>
+        return `<button class="img-item${active ? ' active' : ''}" data-id="${escapeHtml(item.id)}" title="${escapeHtml(item.id)}, ${item.width}×${item.height}${others ? `, ${escapeHtml(others)} đang mở` : ''}"${active ? ' aria-current="true"' : ''}>
           <img src="${escapeHtml(encodeURI(item.url))}" alt="" loading="lazy" />
-          <div>
-            <div class="img-title"><span>${escapeHtml(item.id.slice(0, -4))}</span>${escapeHtml(item.id.slice(-4))}</div>
-            <div class="img-meta${item.labeled_pct > 0 ? ' done' : ''}">${item.labeled_pct > 0 ? `${item.labeled_pct}%${item.instances ? ` · ${item.instances} vùng` : ''}` : 'Chưa có nhãn'}</div>
-            ${others ? `<div class="editor">${escapeHtml(others)} đang mở</div>` : ''}
-          </div></button>`;
+          <span class="img-title"><span>${escapeHtml(item.id.slice(0, -4))}</span>${escapeHtml(item.id.slice(-4))}</span>
+          <span class="img-meta${others ? ' editor' : ''}">${others ? escapeHtml(others) : item.labeled_pct > 0 ? `${Math.round(item.labeled_pct)}%` : ''}</span></button>`;
       }).join('');
       if (html === listHtml) return; // đồng bộ mỗi 8–10 giây, không vẽ lại khi không đổi
       listHtml = html;
@@ -1223,7 +1254,7 @@
       if (!maskBuf) return;
       const seq = selectSeq, btn = e.currentTarget;
       btn.disabled = true;
-      showToast('Đang chạy SegFormer-B4 trên GPU...');
+      showToast('Đang chạy model chung...');
       try {
         const res = await fetch('/api/predict_model', {
           method: 'POST', headers: {'Content-Type':'application/json'},
@@ -1241,7 +1272,7 @@
         maskBuf = buf; selId = null;
         saveSeq++; setSaveState('dirty');
         rebuildMaskCanvas(); draw(); updateLocalStats();
-        showToast(`Đã nạp kết quả Model v${d.model_version} (${d.ms} ms). Sửa thêm hoặc bấm Lưu.`);
+        showToast(`Đã nạp kết quả ${d.engine || 'model'} v${d.model_version} (${d.ms} ms). Sửa thêm hoặc bấm Lưu.`);
       } catch (_) {
         showToast('Không kết nối được server AI');
       } finally {
@@ -1253,7 +1284,7 @@
       const res = await fetch('/api/images');
       const data = await res.json();
       images = data.images || [];
-      document.getElementById('btn-predict-ai').title = `Chạy SegFormer-B4 lên ảnh đang mở (server dùng ${data.device.toUpperCase()})`;
+      document.getElementById('btn-predict-ai').title = `Dùng model chung tô nhãn cho ảnh đang mở (server dùng ${data.device.toUpperCase()})`;
       renderOnlineUsers(data.online_users || []);
       renderModelSummary(data.model);
       renderImageList();
