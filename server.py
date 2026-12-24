@@ -177,11 +177,19 @@ def load_sam():
         unload_b2_model()
         unload_dino_model()
         print("[SAM] Loading facebook/sam-vit-base on", device)
-        sam_proc = SamProcessor.from_pretrained("facebook/sam-vit-base")
-        sam_model = SamModel.from_pretrained(
-            "facebook/sam-vit-base",
-            dtype=torch.float16 if device == "cuda" else torch.float32,
-        ).to(device)
+        try:
+            sam_proc = SamProcessor.from_pretrained("facebook/sam-vit-base", local_files_only=True)
+            sam_model = SamModel.from_pretrained(
+                "facebook/sam-vit-base",
+                dtype=torch.float16 if device == "cuda" else torch.float32,
+                local_files_only=True,
+            ).to(device)
+        except Exception:
+            sam_proc = SamProcessor.from_pretrained("facebook/sam-vit-base")
+            sam_model = SamModel.from_pretrained(
+                "facebook/sam-vit-base",
+                dtype=torch.float16 if device == "cuda" else torch.float32,
+            ).to(device)
         sam_model.eval()
         print("[SAM] Ready!")
     return sam_proc, sam_model
