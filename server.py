@@ -670,22 +670,25 @@ class TrainReq(BaseModel):
 
 def _extract_cutouts_and_bgs(pairs):
     """Extract clean isolated foreground cutouts (1=Cây mía, 2=Lá mía) and background patches (3=Vật khác / nền)
-    for realistic dense-pile Copy-Paste synthesis."""
+    strictly from isolated specimen sheets (where background class 3 > 40%) so dense tangled piles are never
+    chopped into broken giant blobs."""
     cutouts = {1: [], 2: []}
     bg_patches = []
     for im, mk in pairs:
         h, w = im.shape[:2]
-        # Sample clean background/other patches if class 3 is present
-        if (mk == 3).mean() > 0.25:
-            bg_mask = (mk == 3).astype(np.uint8)
-            for _ in range(16):
-                ps = min(256, h, w)
-                y0 = random.randint(0, h - ps)
-                x0 = random.randint(0, w - ps)
-                if bg_mask[y0:y0+ps, x0:x0+ps].mean() > 0.85:
-                    bg_patches.append(im[y0:y0+ps, x0:x0+ps].copy())
-                    if len(bg_patches) >= 12:
-                        break
+        bg_ratio = float((mk == 3).mean())
+        if bg_ratio < 0.40:
+            continue
+        bg_mask = (mk == 3).astype(np.uint8)
+        for _ in range(16):
+            ps = min(256, h, w)
+            y0 = random.randint(0, h - ps)
+            x0 = random.randint(0, w - ps)
+            if bg_mask[y0:y0+ps, x0:x0+ps].mean() > 0.85:
+                bg_patches.append(im[y0:y0+ps, x0:x0+ps].copy())
+                if len(bg_patches) >= 12:
+                    break
+        max_comp_area = int(0.15 * h * w)
         for cid in (1, 2):
             bin_m = (mk == cid).astype(np.uint8)
             if bin_m.sum() < 250:
@@ -693,7 +696,7 @@ def _extract_cutouts_and_bgs(pairs):
             n_lbl, lbl_map, stats, _ = cv2.connectedComponentsWithStats(bin_m)
             for lid in range(1, n_lbl):
                 area = int(stats[lid, cv2.CC_STAT_AREA])
-                if area < 300:
+                if area < 300 or area > max_comp_area:
                     continue
                 x = int(stats[lid, cv2.CC_STAT_LEFT])
                 y = int(stats[lid, cv2.CC_STAT_TOP])
@@ -869,17 +872,21 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             yb_np = np.empty((micro_bs, crop_sz, crop_sz), dtype=np.int64)
 
             model.train()
+            dense_pairs = [(im, mk) for (im, mk) in pairs if float((mk == 3).mean()) < 0.40]
+            cp_prob = 0.45 if dense_pairs else 0.65
             mode_lbl = "Train tiếp + Copy-Paste" if (resuming and use_copypaste) else ("Train tiếp" if resuming else "Train mới")
-            train_state["status"] = f"{mode_lbl} ({len(pairs)} ảnh · {n_cutouts} mẫu ghép)..."
+            train_state["status"] = f"{mode_lbl} ({len(pairs)} ảnh · {len(dense_pairs)} đống mía · {n_cutouts} mẫu ghép)..."
             for step in range(1, total_steps + 1):
                 opt.zero_grad(set_to_none=True)
                 step_loss = 0.0
                 for _ac in range(accum_steps):
                     for bi in range(micro_bs):
-                        if use_copypaste and random.random() < 0.65:
+                        r_pick = random.random()
+                        if use_copypaste and r_pick < cp_prob:
                             ic, mc = _make_dense_copypaste_crop(crop_sz, cutouts, bg_patches)
                         else:
-                            im, mk = random.choice(pairs)
+                            # When real dense-pile labels exist, prioritize them (70% dense pile, 30% all pairs)
+                            im, mk = random.choice(dense_pairs) if (dense_pairs and random.random() < 0.70) else random.choice(pairs)
                             # Multi-scale zoom (0.55x .. 1.30x) so model generalizes across camera distances
                             sc = random.uniform(0.55, 1.30)
                             h0, w0 = im.shape[:2]
