@@ -126,11 +126,22 @@
     .cls-btn.active { background: var(--active); font-weight: 500; }
     .cls-btn kbd { width: 10px; text-align: right; font-weight: 400; }
     .swatch { width: 9px; height: 9px; border-radius: 2.5px; flex: none; background: var(--c); }
-    .side.right > .leaf { padding: 8px 12px 10px; }
-    .ratio { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
-    .ratio strong { font-size: 18px; font-weight: 600; line-height: 1.1; }
+    .side.right > .leaf { padding: 8px 12px 10px; display: grid; gap: 6px; }
+    .ratio { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+    .ratio strong { font-size: 16px; font-weight: 600; line-height: 1.1; }
     #cov-badge { font-size: 11px; }
     #share { display: flex; gap: 1px; height: 4px; border-radius: 2px; overflow: hidden; background: var(--active); }
+    .mass-box { padding-top: 7px; border-top: 1px dashed var(--border); display: grid; gap: 5px; }
+    .mass-head { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+    .mass-head strong { font-size: 16px; font-weight: 600; line-height: 1.1; color: var(--q-ink); }
+    .mass-rows { display: grid; gap: 2px; font-size: 11px; }
+    .mass-row { display: flex; align-items: center; gap: 6px; }
+    .mass-row .val { font-weight: 600; color: var(--text); }
+    .mass-inputs { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-top: 2px; }
+    .mass-field { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+    .mass-field input { width: 44px; height: 22px; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--text); text-align: right; font-variant-numeric: tabular-nums; -moz-appearance: textfield; }
+    .mass-field input::-webkit-inner-spin-button, .mass-field input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+    .mass-field input:focus { border-color: var(--md); outline: none; }
     .side.right > .insts { flex: 1 0 150px; min-height: 0; display: flex; flex-direction: column; }
     #inst-list { flex: 1 1 0; min-height: 60px; overflow-y: auto; margin-bottom: 7px; }
     #inst-list > p { padding: 0 6px; }
@@ -142,7 +153,9 @@
     .inst-row button[aria-pressed="true"] { background: var(--text); color: #fff; }
 
     .model { display: grid; gap: 4px; }
-    .model .pane-head { margin-bottom: -7px; }
+    .model .pane-head { margin-bottom: -7px; gap: 6px; }
+    .model .pane-head h2 { overflow: hidden; text-overflow: ellipsis; }
+    #model-size-label { flex: none; }
     #model-size-label, #model-meta-label, #train-box { font-size: 11px; }
     #model-meta-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #btn-rollback { margin-right: -8px; }
@@ -244,8 +257,26 @@
         <label class="row" style="margin-top:3px">Độ đậm <input class="grow" id="mask-opacity" type="range" min="0" max="90" value="28" /></label>
       </section>
       <section class="leaf">
-        <p class="ratio" title="Lá mía ÷ (Cây mía + Lá mía), tính theo diện tích đã tô nhãn"><span>Tỷ lệ lá</span><span class="grow muted" id="cov-badge"></span><strong id="trash-ratio-val">—</strong></p>
+        <p class="ratio" title="Lá mía ÷ (Cây mía + Lá mía), tính theo diện tích pixel đã tô nhãn"><span>Diện tích lá</span><span class="grow muted" id="cov-badge"></span><strong id="trash-ratio-val">—</strong></p>
         <div id="share" aria-hidden="true"></div>
+        <div class="mass-box" title="Quy đổi từ diện tích bề mặt sang tỷ lệ khối lượng: w = (k × A_lá) / (A_mía + k × A_lá)">
+          <p class="mass-head"><span>KL lá &amp; rác</span><span class="grow muted" style="font-size:11px">ước tính</span><strong id="mass-ratio-val">—</strong></p>
+          <div class="mass-rows">
+            <div class="mass-row"><span class="swatch" style="--c:#f5b301"></span><span class="grow muted">Lá &amp; rác</span><span class="val" id="mass-trash-val">—</span></div>
+            <div class="mass-row"><span class="swatch" style="--c:#1ea7e8"></span><span class="grow muted">Mía sạch</span><span class="val" id="mass-cane-val">—</span></div>
+          </div>
+          <div class="mass-inputs">
+            <label class="mass-field" title="Tổng khối lượng lô / xe mía để quy đổi ra tấn hoặc kg">
+              <span>Tổng</span>
+              <input id="truck-tons" type="number" min="0.1" max="500" step="0.5" value="20" aria-label="Tổng khối lượng (tấn)" />
+              <span>tấn</span>
+            </label>
+            <label class="mass-field" title="Hệ số quy đổi diện tích → khối lượng (k = tỷ trọng bề mặt lá / thân mía; mặc định 0.10 ≈ thân mía nặng gấp 10× lá trên cùng diện tích). Hiệu chuẩn lại theo số cân thực tế nhà máy.">
+              <span>k</span>
+              <input id="mass-k" type="number" min="0.01" max="1" step="0.01" value="0.10" aria-label="Hệ số quy đổi khối lượng k" />
+            </label>
+          </div>
+        </div>
       </section>
       <section class="insts">
         <div class="pane-head"><h2 class="grow">Vùng đã khoanh <span id="inst-count">0</span></h2></div>
@@ -700,6 +731,47 @@
       }
     }
 
+    const truckTonsInput = document.getElementById('truck-tons');
+    const massKInput = document.getElementById('mass-k');
+    if (localStorage.getItem('qns_truck_tons')) truckTonsInput.value = localStorage.getItem('qns_truck_tons');
+    if (localStorage.getItem('qns_mass_k')) massKInput.value = localStorage.getItem('qns_mass_k');
+    function fmtWeight(tons) {
+      if (!Number.isFinite(tons)) return '—';
+      if (tons < 1) return `${Math.round(tons * 1000).toLocaleString('vi-VN')} kg`;
+      return `${tons.toFixed(2)} tấn`;
+    }
+    let lastCnt = {1:0, 2:0, 3:0};
+    function updateWeightEstimate(cnt = lastCnt) {
+      const canePx = cnt[1] || 0, leafPx = cnt[2] || 0;
+      const ratioEl = document.getElementById('mass-ratio-val');
+      const trashEl = document.getElementById('mass-trash-val');
+      const caneEl = document.getElementById('mass-cane-val');
+      if (canePx + leafPx <= 0) {
+        ratioEl.textContent = '—';
+        trashEl.textContent = '—';
+        caneEl.textContent = '—';
+        return;
+      }
+      const totalTons = Math.max(0.1, parseFloat(truckTonsInput.value) || 20);
+      const k = Math.max(0.01, Math.min(1.0, parseFloat(massKInput.value) || 0.10));
+      const wLeaf = (k * leafPx) / (canePx + k * leafPx);
+      const trashTons = totalTons * wLeaf;
+      const caneTons = Math.max(0, totalTons - trashTons);
+      ratioEl.textContent = `${(wLeaf * 100).toFixed(1)}%`;
+      trashEl.textContent = fmtWeight(trashTons);
+      caneEl.textContent = fmtWeight(caneTons);
+    }
+    truckTonsInput.addEventListener('input', () => {
+      const v = parseFloat(truckTonsInput.value);
+      if (Number.isFinite(v) && v > 0) localStorage.setItem('qns_truck_tons', String(v));
+      updateWeightEstimate();
+    });
+    massKInput.addEventListener('input', () => {
+      const v = parseFloat(massKInput.value);
+      if (Number.isFinite(v) && v > 0) localStorage.setItem('qns_mass_k', String(v));
+      updateWeightEstimate();
+    });
+
     function updateLocalStats() {
       if (!maskBuf) return;
       let labeled = 0;
@@ -708,10 +780,12 @@
         const v = maskBuf[i];
         if (v > 0 && cnt[v] !== undefined) { labeled++; cnt[v]++; }
       }
-      const pct = (labeled / maskBuf.length * 100).toFixed(1);
-      document.getElementById('cov-badge').textContent = `đã tô ${pct}%`;
+      lastCnt = cnt;
+      const pct = (labeled / maskBuf.length * 100).toFixed(0);
+      document.getElementById('cov-badge').textContent = `${pct}%`;
       const caneLeaf = cnt[1] + cnt[2];
       document.getElementById('trash-ratio-val').textContent = caneLeaf > 0 ? (cnt[2] / caneLeaf * 100).toFixed(1) + '%' : '—';
+      updateWeightEstimate(cnt);
       renderClassList(cnt, maskBuf.length);
       renderInstanceList(labeled > 0);
     }
@@ -994,7 +1068,7 @@
         sizeEl.textContent = `${m.size_mb} MB`;
         const parts = [];
         if (lat.images_used != null) parts.push(`${lat.images_used} ảnh`);
-        if (lat.timestamp) parts.push(lat.timestamp.slice(0, 10));
+        if (lat.timestamp) parts.push(lat.timestamp.slice(0, 16));
         if (lat.loss != null) parts.push(`loss ${lat.loss}`);
         metaEl.textContent = parts.join(', ') || 'Sẵn sàng dùng chung';
         metaEl.title = [lat.trained_by && `Người huấn luyện: ${lat.trained_by}`, lat.timestamp].filter(Boolean).join(', ');
