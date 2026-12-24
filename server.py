@@ -35,7 +35,10 @@ EXPORT_DIR = ROOT / "exports"
 VERSIONS_DIR = EXPORT_DIR / "model_versions"
 STATIC_DIR = ROOT / "static"
 ACTIVE_CKPT = EXPORT_DIR / "sugarcane_handlabeled_b4.pt"
-DINO_CKPT = EXPORT_DIR / "sugarcane_handlabeled_dinov2_head.pt"
+DINO_CKPT = EXPORT_DIR / "sugarcane_handlabeled_dinov2_large.pt"
+DINO_MODEL_ID = "facebook/dinov2-large"
+DINO_HIDDEN_DIM = 1024
+DINO_UNFREEZE_FROM = 20  # Unfreeze top 4 blocks (20..23) + layernorm of 24-layer ViT-L/14
 HISTORY_FILE = EXPORT_DIR / "model_history.json"
 
 for d in [IMG_DIR, MASK_DIR, INST_DIR, EXPORT_DIR, VERSIONS_DIR, STATIC_DIR]:
@@ -90,7 +93,7 @@ def get_model_summary():
     return {
         "has_model": has_ckpt,
         "has_dino": DINO_CKPT.exists(),
-        "engine": "B4 + DINOv2" if DINO_CKPT.exists() else "SegFormer-B4",
+        "engine": "B4 + DINOv2-L (370M)" if DINO_CKPT.exists() else "SegFormer-B4",
         "version": latest["version"] if latest else 0,
         "latest": latest,
         "history_count": len(hist),
@@ -298,11 +301,11 @@ class SugarcaneSegFormerB4(nn.Module):
             s_full,
         ], dim=1))
 
-# ==================== DINOV2-BASE MULTI-LAYER DPT + FULL-RES EDGE SKIP HEAD ====================
+# ==================== DINOV2-LARGE (304M) MULTI-LAYER DPT + FULL-RES EDGE SKIP ====================
 class SugarcaneDINOv2Head(nn.Module):
-    """Lightweight trainable multi-layer DPT + StripPooling + Full-Res RGB Edge Skip decoder
-    paired with frozen facebook/dinov2-base (ViT-B/14, 86M params, 3D geometry-aware features)."""
-    def __init__(self, in_dim=768, embed_dim=160, num_classes=NUM_CLASSES):
+    """Multi-layer DPT + StripPooling + Full-Res RGB Edge Skip decoder paired with
+    facebook/dinov2-large (ViT-L/14, 304M params, 24 layers, top 4 blocks unfrozen)."""
+    def __init__(self, in_dim=DINO_HIDDEN_DIM, embed_dim=192, num_classes=NUM_CLASSES):
         super().__init__()
         self.projs = nn.ModuleList([
             nn.Sequential(nn.Conv2d(in_dim, embed_dim, 1, bias=False), nn.BatchNorm2d(embed_dim), nn.ReLU(inplace=True))
@@ -373,16 +376,35 @@ class SugarcaneDINOv2Head(nn.Module):
             s_full,
         ], dim=1))
 
-def _extract_dinov2_4layers(backbone, pixel_values):
-    """Extract 4 multi-depth feature maps (layers 3, 6, 9, 12) from frozen DINOv2-Base."""
+def _extract_dinov2_4layers(backbone, pixel_values, train_top4: bool = False):
+    """Extract 4 multi-depth feature maps (layers 6, 12, 18, 24) from DINOv2-Large (ViT-L/14).
+    During training, layers 0..19 run frozen under no_grad (low VRAM) while layers 20..23 + layernorm
+    propagate gradients to adapt high-level 3D sugarcane/leaf geometry."""
     B, _, H, W = pixel_values.shape
     gh, gw = H // 14, W // 14
-    out = backbone(pixel_values=pixel_values, output_hidden_states=True)
-    hs = out.hidden_states
+    saved = {}
+    if train_top4:
+        with torch.no_grad():
+            x = backbone.embeddings(pixel_values.half() if pixel_values.is_cuda else pixel_values)
+            for idx in range(DINO_UNFREEZE_FROM):
+                out = backbone.encoder.layer[idx](x)
+                x = out[0] if isinstance(out, tuple) else out
+                if idx in (5, 11, 17):
+                    saved[idx] = x.detach()
+        x = x.float()
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=pixel_values.is_cuda):
+            for idx in range(DINO_UNFREEZE_FROM, len(backbone.encoder.layer)):
+                out = backbone.encoder.layer[idx](x)
+                x = out[0] if isinstance(out, tuple) else out
+            x = backbone.layernorm(x)
+            saved[23] = x
+    else:
+        out = backbone(pixel_values=pixel_values, output_hidden_states=True)
+        hs = out.hidden_states
+        saved = {5: hs[6], 11: hs[12], 17: hs[18], 23: hs[24]}
     feats = []
-    for idx in (3, 6, 9, 12):
-        # Drop CLS token at position 0, reshape spatial tokens to (B, 768, gh, gw)
-        t = hs[idx][:, 1:, :].transpose(1, 2).reshape(B, 768, gh, gw)
+    for key in (5, 11, 17, 23):
+        t = saved[key][:, 1:, :].transpose(1, 2).reshape(B, DINO_HIDDEN_DIM, gh, gw)
         feats.append(t)
     return feats
 
@@ -931,6 +953,35 @@ def _sample_train_crop(crop_sz: int, pairs, dense_pairs, cutouts, bg_patches, us
     rgb_c *= (1.0 / 255.0)
     return rgb_c.transpose(2, 0, 1), mc
 
+def _lovasz_grad(gt_sorted):
+    gts = gt_sorted.sum()
+    intersection = gts - gt_sorted.float().cumsum(0)
+    union = gts + (1.0 - gt_sorted.float()).cumsum(0)
+    jaccard = 1.0 - intersection / union.clamp_min(1e-6)
+    if gt_sorted.numel() > 1:
+        jaccard[1:] = jaccard[1:] - jaccard[:-1]
+    return jaccard
+
+def _lovasz_softmax_loss(probs_fg, labels):
+    """Direct differentiable Jaccard/mIoU surrogate (Lovász-Softmax, Berman et al.) over valid pixels."""
+    valid = (labels > 0)
+    if not valid.any():
+        return probs_fg.sum() * 0.0
+    lbl_v = labels[valid]
+    probs_v = probs_fg.permute(0, 2, 3, 1)[valid]  # (N, C_fg)
+    losses = []
+    for c_idx in range(probs_v.shape[1]):
+        fg = (lbl_v == (c_idx + 1)).float()
+        if fg.sum() == 0:
+            continue
+        errors = (fg - probs_v[:, c_idx]).abs()
+        err_sorted, perm = torch.sort(errors, dim=0, descending=True)
+        fg_sorted = fg[perm]
+        losses.append(torch.dot(err_sorted, _lovasz_grad(fg_sorted)))
+    if not losses:
+        return probs_fg.sum() * 0.0
+    return sum(losses) / len(losses)
+
 def _compute_boundary_focal_dice_loss(logits, yb, cls_w):
     yb_f = yb.unsqueeze(1).float()
     b_max = F.max_pool2d(yb_f, kernel_size=5, stride=1, padding=2)
@@ -941,13 +992,14 @@ def _compute_boundary_focal_dice_loss(logits, yb, cls_w):
     ce_raw = F.cross_entropy(logits, yb, weight=cls_w, ignore_index=0, reduction="none")
     pt = torch.exp(-ce_raw)
     focal = (((1.0 - pt) ** 1.5) * ce_raw * edge_w).sum() / edge_w.sum().clamp_min(1.0)
-    probs = F.softmax(logits, dim=1)
+    probs = F.softmax(logits.float(), dim=1)
     oh = F.one_hot(yb.clamp(0, NUM_CLASSES - 1), num_classes=NUM_CLASSES).permute(0, 3, 1, 2).float()
     vm = valid_f.unsqueeze(1)
     inter = (probs[:, 1:] * oh[:, 1:] * vm).sum(dim=(0, 2, 3))
     denom = (probs[:, 1:] * vm).sum(dim=(0, 2, 3)) + (oh[:, 1:] * vm).sum(dim=(0, 2, 3)) + 1e-5
     dice = 1.0 - (2.0 * inter / denom).mean()
-    return focal + 0.8 * dice
+    lovasz = _lovasz_softmax_loss(probs[:, 1:], yb)
+    return focal + 0.55 * lovasz + 0.35 * dice
 
 def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: str):
     global train_state
@@ -1089,75 +1141,119 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             if device == "cuda":
                 torch.cuda.empty_cache()
 
-            # ==================== PHASE 2: DINOV2-BASE HEAD (3D GEOMETRY) ====================
-            train_state["status"] = f"[2/2] Nạp DINOv2-Base (86M) train đầu giải mã..."
+            # ==================== PHASE 2: DINOV2-LARGE (304M, TOP 4 BLOCKS UNFROZEN) ====================
+            train_state["status"] = f"[2/2] Nạp DINOv2-Large (304M) mở khóa 4 tầng cuối..."
             try:
-                d_backbone = Dinov2Model.from_pretrained("facebook/dinov2-base", local_files_only=True)
+                d_backbone = Dinov2Model.from_pretrained(DINO_MODEL_ID, local_files_only=True)
             except Exception:
-                d_backbone = Dinov2Model.from_pretrained("facebook/dinov2-base")
-            d_backbone = (d_backbone.half() if device == "cuda" else d_backbone.float()).to(device)
-            d_backbone.eval()
+                d_backbone = Dinov2Model.from_pretrained(DINO_MODEL_ID)
             for p in d_backbone.parameters():
                 p.requires_grad_(False)
+            # Freeze embeddings + blocks 0..19 in FP16 for tiny VRAM; unfreeze top 4 blocks (20..23) + layernorm in FP32
+            if device == "cuda":
+                d_backbone.embeddings = d_backbone.embeddings.half().to("cuda")
+                for i in range(DINO_UNFREEZE_FROM):
+                    d_backbone.encoder.layer[i] = d_backbone.encoder.layer[i].half().to("cuda")
+                for i in range(DINO_UNFREEZE_FROM, len(d_backbone.encoder.layer)):
+                    d_backbone.encoder.layer[i] = d_backbone.encoder.layer[i].float().to("cuda")
+                    for p in d_backbone.encoder.layer[i].parameters():
+                        p.requires_grad_(True)
+                d_backbone.layernorm = d_backbone.layernorm.float().to("cuda")
+                for p in d_backbone.layernorm.parameters():
+                    p.requires_grad_(True)
+            else:
+                d_backbone = d_backbone.float().to(device)
+                for i in range(DINO_UNFREEZE_FROM, len(d_backbone.encoder.layer)):
+                    for p in d_backbone.encoder.layer[i].parameters():
+                        p.requires_grad_(True)
+                for p in d_backbone.layernorm.parameters():
+                    p.requires_grad_(True)
+            d_backbone.eval()
+            for i in range(DINO_UNFREEZE_FROM, len(d_backbone.encoder.layer)):
+                d_backbone.encoder.layer[i].train()
 
-            d_head = SugarcaneDINOv2Head(in_dim=768, embed_dim=160, num_classes=NUM_CLASSES)
+            d_head = SugarcaneDINOv2Head(in_dim=DINO_HIDDEN_DIM, embed_dim=192, num_classes=NUM_CLASSES)
             dino_resuming = bool(continue_from_existing and DINO_CKPT.exists())
             if dino_resuming:
-                sd_d = torch.load(str(DINO_CKPT), map_location="cpu", weights_only=True)
-                d_head.load_state_dict(sd_d)
-                del sd_d
-                d_lr = 3.5e-4
+                ck_d = torch.load(str(DINO_CKPT), map_location="cpu", weights_only=True)
+                d_head.load_state_dict(ck_d["head"])
+                for idx_str, l_sd in ck_d.get("top_layers", {}).items():
+                    d_backbone.encoder.layer[int(idx_str)].load_state_dict(l_sd)
+                if "layernorm" in ck_d:
+                    d_backbone.layernorm.load_state_dict(ck_d["layernorm"])
+                del ck_d
+                d_lr_head, d_lr_top = 3e-4, 1.5e-5
             else:
-                d_lr = 8e-4
+                d_lr_head, d_lr_top = 7e-4, 2.5e-5
             d_head = d_head.to(device)
             d_head.train()
 
-            d_opt = torch.optim.AdamW(d_head.parameters(), lr=d_lr, weight_decay=1e-2)
-            d_sched = torch.optim.lr_scheduler.CosineAnnealingLR(d_opt, T_max=dino_steps, eta_min=1e-5)
+            top_params = list(d_backbone.layernorm.parameters())
+            for i in range(DINO_UNFREEZE_FROM, len(d_backbone.encoder.layer)):
+                top_params.extend(d_backbone.encoder.layer[i].parameters())
+
+            d_opt = torch.optim.AdamW([
+                {"params": d_head.parameters(), "lr": d_lr_head},
+                {"params": top_params, "lr": d_lr_top},
+            ], weight_decay=1e-2)
+            d_sched = torch.optim.lr_scheduler.CosineAnnealingLR(d_opt, T_max=dino_steps, eta_min=5e-6)
             d_scaler = torch.amp.GradScaler("cuda") if device == "cuda" else None
 
-            # 392 = 28 * 14 (exact ViT-B/14 patch grid)
+            # 392 = 28 * 14 (exact ViT-L/14 grid), micro_bs=2 x accum=2 for low VRAM with 4 unfrozen blocks
             d_crop = 392
-            d_bs = 4
-            xb_d = np.empty((d_bs, 3, d_crop, d_crop), dtype=np.float32)
-            yb_d = np.empty((d_bs, d_crop, d_crop), dtype=np.int64)
+            d_micro_bs = 2
+            d_accum = 2
+            xb_d = np.empty((d_micro_bs, 3, d_crop, d_crop), dtype=np.float32)
+            yb_d = np.empty((d_micro_bs, d_crop, d_crop), dtype=np.int64)
 
-            train_state["status"] = f"[2/2] DINOv2-Base Head ({len(pairs)} ảnh · {n_cutouts} mẫu)..."
+            train_state["status"] = f"[2/2] DINOv2-Large 304M ({len(pairs)} ảnh · {n_cutouts} mẫu)..."
             for dstep in range(1, dino_steps + 1):
-                for bi in range(d_bs):
-                    xb_d[bi], yb_d[bi] = _sample_train_crop(d_crop, pairs, dense_pairs, cutouts, bg_patches, use_copypaste, cp_prob)
-                xb = (torch.from_numpy(xb_d).to(device, non_blocking=True) - mean_t) / std_t
-                yb = torch.from_numpy(yb_d).to(device, non_blocking=True)
-
                 d_opt.zero_grad(set_to_none=True)
-                with torch.no_grad():
-                    xb_in = xb.half() if device == "cuda" else xb
-                    feats_4 = _extract_dinov2_4layers(d_backbone, xb_in)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
-                    logits_d = d_head(feats_4, xb)
-                    loss_d = _compute_boundary_focal_dice_loss(logits_d, yb, cls_w)
+                d_step_loss = 0.0
+                for _ac in range(d_accum):
+                    for bi in range(d_micro_bs):
+                        xb_d[bi], yb_d[bi] = _sample_train_crop(d_crop, pairs, dense_pairs, cutouts, bg_patches, use_copypaste, cp_prob)
+                    xb = (torch.from_numpy(xb_d).to(device, non_blocking=True) - mean_t) / std_t
+                    yb = torch.from_numpy(yb_d).to(device, non_blocking=True)
+
+                    feats_4 = _extract_dinov2_4layers(d_backbone, xb, train_top4=True)
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
+                        logits_d = d_head(feats_4, xb)
+                        loss_d = _compute_boundary_focal_dice_loss(logits_d, yb, cls_w) / d_accum
+
+                    if d_scaler is not None:
+                        d_scaler.scale(loss_d).backward()
+                    else:
+                        loss_d.backward()
+                    d_step_loss += float(loss_d.item())
 
                 if d_scaler is not None:
-                    d_scaler.scale(loss_d).backward()
                     d_scaler.unscale_(d_opt)
-                    torch.nn.utils.clip_grad_norm_(d_head.parameters(), 1.0)
+                    torch.nn.utils.clip_grad_norm_(list(d_head.parameters()) + top_params, 1.0)
                     old_s = d_scaler.get_scale()
                     d_scaler.step(d_opt)
                     d_scaler.update()
                     if d_scaler.get_scale() >= old_s:
                         d_sched.step()
                 else:
-                    loss_d.backward()
-                    torch.nn.utils.clip_grad_norm_(d_head.parameters(), 1.0)
+                    torch.nn.utils.clip_grad_norm_(list(d_head.parameters()) + top_params, 1.0)
                     d_opt.step()
                     d_sched.step()
 
                 train_state["step"] = total_steps + dstep
-                train_state["loss"] = round(float(loss_d.item()), 4)
+                train_state["loss"] = round(d_step_loss, 4)
                 train_state["elapsed_sec"] = round(time.perf_counter() - t_start, 1)
 
-            tmp_dino = EXPORT_DIR / "._tmp_dino_head.pt"
-            torch.save(d_head.state_dict(), str(tmp_dino))
+            tmp_dino = EXPORT_DIR / "._tmp_dino_large.pt"
+            dino_payload = {
+                "head": {k: v.cpu() for k, v in d_head.state_dict().items()},
+                "top_layers": {
+                    str(i): {k: v.cpu() for k, v in d_backbone.encoder.layer[i].state_dict().items()}
+                    for i in range(DINO_UNFREEZE_FROM, len(d_backbone.encoder.layer))
+                },
+                "layernorm": {k: v.cpu() for k, v in d_backbone.layernorm.state_dict().items()},
+            }
+            torch.save(dino_payload, str(tmp_dino))
             os.replace(str(tmp_dino), str(DINO_CKPT))
             dino_loss = train_state["loss"]
 
@@ -1165,7 +1261,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             hist.append({
                 "version": new_ver,
                 "mode": "continue" if resuming else "scratch",
-                "engine": "B4 + DINOv2",
+                "engine": "B4 + DINOv2-L (370M)",
                 "trained_by": trained_by,
                 "timestamp": datetime.now().strftime("%d/%m %H:%M"),
                 "images_used": len(pairs),
@@ -1176,7 +1272,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             })
             save_model_history(hist)
             train_state["checkpoint"] = str(ACTIVE_CKPT)
-            train_state["status"] = f"Đã cập nhật Ensemble B4+DINOv2 v{new_ver} ({len(pairs)} ảnh · B4={b4_loss} · DINO={dino_loss} · {train_state['elapsed_sec']}s)"
+            train_state["status"] = f"Đã cập nhật Ensemble B4+DINOv2-Large v{new_ver} ({len(pairs)} ảnh · B4={b4_loss} · DINO-L={dino_loss} · {train_state['elapsed_sec']}s)"
         except Exception as e:
             traceback.print_exc()
             train_state["error"] = str(e)
@@ -1317,58 +1413,81 @@ def _get_dino_models(target_dev: str):
     mt = DINO_CKPT.stat().st_mtime
     if dino_head is None or dino_backbone is None or dino_mtime != mt or dino_device != target_dev:
         unload_dino_model()
-        print(f"[DINOv2] Loading DINOv2-Base + head on {target_dev}...", flush=True)
+        print(f"[DINOv2-Large] Loading 304M backbone + fine-tuned top 4 blocks + head on {target_dev}...", flush=True)
         try:
-            bb = Dinov2Model.from_pretrained("facebook/dinov2-base", local_files_only=True)
+            bb = Dinov2Model.from_pretrained(DINO_MODEL_ID, local_files_only=True)
         except Exception:
-            bb = Dinov2Model.from_pretrained("facebook/dinov2-base")
+            bb = Dinov2Model.from_pretrained(DINO_MODEL_ID)
+        hd = SugarcaneDINOv2Head(in_dim=DINO_HIDDEN_DIM, embed_dim=192, num_classes=NUM_CLASSES)
+        ck = torch.load(str(DINO_CKPT), map_location="cpu", weights_only=True)
+        hd.load_state_dict(ck["head"])
+        for idx_str, l_sd in ck.get("top_layers", {}).items():
+            bb.encoder.layer[int(idx_str)].load_state_dict(l_sd)
+        if "layernorm" in ck:
+            bb.layernorm.load_state_dict(ck["layernorm"])
+        del ck
         bb = (bb.half() if target_dev == "cuda" else bb.float()).to(target_dev)
         bb.eval()
-        hd = SugarcaneDINOv2Head(in_dim=768, embed_dim=160, num_classes=NUM_CLASSES)
-        sd = torch.load(str(DINO_CKPT), map_location="cpu", weights_only=True)
-        hd.load_state_dict(sd)
-        del sd
         hd = (hd.half() if target_dev == "cuda" else hd.float()).to(target_dev)
         hd.eval()
         dino_backbone = bb
         dino_head = hd
         dino_mtime = mt
         dino_device = target_dev
-        print(f"[DINOv2] Ready on {target_dev}!", flush=True)
+        print(f"[DINOv2-Large] Ready on {target_dev}!", flush=True)
     return dino_backbone, dino_head
+
+def _tiled_cuda_dino_scale_logits(bb, hd, rgb_in: np.ndarray, mean_t, std_t, dtype):
+    hs, ws = rgb_in.shape[:2]
+    tile_sz = 448
+    stride = 392
+    acc = torch.zeros((NUM_CLASSES - 1, hs, ws), dtype=torch.float32, device="cuda")
+    cnt = torch.zeros((1, hs, ws), dtype=torch.float32, device="cuda")
+    ys = _tile_starts(hs, min(tile_sz, hs), stride)
+    xs = _tile_starts(ws, min(tile_sz, ws), stride)
+    for y0 in ys:
+        y1 = min(hs, y0 + tile_sz)
+        th = y1 - y0
+        nh = max(14, int(np.ceil(th / 14) * 14))
+        for x0 in xs:
+            x1 = min(ws, x0 + tile_sz)
+            tw = x1 - x0
+            nw = max(14, int(np.ceil(tw / 14) * 14))
+            crop = rgb_in[y0:y1, x0:x1]
+            crop_in = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nh != th or nw != tw) else crop
+            xt = (torch.from_numpy(crop_in).to("cuda", non_blocking=True).permute(2, 0, 1).unsqueeze(0).to(dtype) / 255.0 - mean_t) / std_t
+            xb_tta = torch.cat([xt, torch.flip(xt, dims=[3])], dim=0)
+            feats_4 = _extract_dinov2_4layers(bb, xb_tta, train_top4=False)
+            out_tta = hd(feats_4, xb_tta)[:, 1:].float()
+            out_lg = (out_tta[0:1] + torch.flip(out_tta[1:2], dims=[3])) * 0.5
+            if nh != th or nw != tw:
+                out_lg = F.interpolate(out_lg, size=(th, tw), mode="bilinear", align_corners=False)
+            acc[:, y0:y1, x0:x1] += out_lg[0]
+            cnt[:, y0:y1, x0:x1] += 1.0
+    out = acc / cnt.clamp_min(1.0)
+    del acc, cnt
+    return out
 
 def _tiled_cuda_dino_probs(rgb_full: np.ndarray, mean_t, std_t, dtype):
     bb, hd = _get_dino_models("cuda")
     h0, w0 = rgb_full.shape[:2]
-    # 448 = 32 * 14 (exact ViT-B/14 grid), stride 392 for clean overlap
-    tile_sz = 448
-    stride = 392
-    acc = torch.zeros((NUM_CLASSES - 1, h0, w0), dtype=torch.float32, device="cuda")
-    cnt = torch.zeros((1, h0, w0), dtype=torch.float32, device="cuda")
-    ys = _tile_starts(h0, min(tile_sz, h0), stride)
-    xs = _tile_starts(w0, min(tile_sz, w0), stride)
+    # Multi-Scale TTA for DINOv2-Large (0.85x context + 1.0x detail, 2-way H-flip each)
+    fused = torch.zeros((NUM_CLASSES - 1, h0, w0), dtype=torch.float32, device="cuda")
     with torch.no_grad():
-        for y0 in ys:
-            y1 = min(h0, y0 + tile_sz)
-            th = y1 - y0
-            nh = max(14, int(np.ceil(th / 14) * 14))
-            for x0 in xs:
-                x1 = min(w0, x0 + tile_sz)
-                tw = x1 - x0
-                nw = max(14, int(np.ceil(tw / 14) * 14))
-                crop = rgb_full[y0:y1, x0:x1]
-                crop_in = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nh != th or nw != tw) else crop
-                xt = (torch.from_numpy(crop_in).to("cuda", non_blocking=True).permute(2, 0, 1).unsqueeze(0).to(dtype) / 255.0 - mean_t) / std_t
-                xb_tta = torch.cat([xt, torch.flip(xt, dims=[3])], dim=0)
-                feats_4 = _extract_dinov2_4layers(bb, xb_tta)
-                out_tta = hd(feats_4, xb_tta)[:, 1:].float()
-                out_lg = (out_tta[0:1] + torch.flip(out_tta[1:2], dims=[3])) * 0.5
-                if nh != th or nw != tw:
-                    out_lg = F.interpolate(out_lg, size=(th, tw), mode="bilinear", align_corners=False)
-                acc[:, y0:y1, x0:x1] += out_lg[0]
-                cnt[:, y0:y1, x0:x1] += 1.0
-    probs_dino = F.softmax(acc / cnt.clamp_min(1.0), dim=0).cpu().numpy()
-    del acc, cnt
+        for sc, weight in ((0.85, 0.35), (1.0, 0.65)):
+            if abs(sc - 1.0) < 1e-3:
+                rgb_sc = rgb_full
+            else:
+                nw = max(64, int(round(w0 * sc)))
+                nh = max(64, int(round(h0 * sc)))
+                rgb_sc = cv2.resize(rgb_full, (nw, nh), interpolation=cv2.INTER_AREA)
+            lg_sc = _tiled_cuda_dino_scale_logits(bb, hd, rgb_sc, mean_t, std_t, dtype)
+            if lg_sc.shape[-2:] != (h0, w0):
+                lg_sc = F.interpolate(lg_sc.unsqueeze(0), size=(h0, w0), mode="bilinear", align_corners=False)[0]
+            fused += weight * lg_sc
+            del lg_sc
+    probs_dino = F.softmax(fused, dim=0).cpu().numpy()
+    del fused
     return probs_dino
 
 def _clean_tiny_speckles(pred: np.ndarray, min_stalk_px: int = 200, min_other_px: int = 80):
@@ -1436,10 +1555,10 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
         probs_b4 = F.softmax(fused, dim=0).cpu().numpy()
         del fused
 
-        # 2) DINOv2-Base 3D Geometry Ensemble Fusion (when trained head is present)
+        # 2) DINOv2-Large (304M) Multi-Scale 3D Geometry Ensemble Fusion (50/50 balanced blend)
         if DINO_CKPT.exists():
             probs_dino = _tiled_cuda_dino_probs(rgb_full, mean_t, std_t, dtype)
-            probs_ens = 0.62 * probs_b4 + 0.38 * probs_dino
+            probs_ens = 0.50 * probs_b4 + 0.50 * probs_dino
             used_ensemble = True
         else:
             probs_ens = probs_b4
@@ -1504,7 +1623,7 @@ def predict_with_trained_model(req: ModelPredictReq):
         "mask_png_b64": b64,
         "ms": round(ms, 1),
         "model_version": m_info["version"],
-        "engine": "Ensemble B4+DINOv2" if used_ens else "SegFormer-B4",
+        "engine": "Ensemble B4+DINOv2-L" if used_ens else "SegFormer-B4",
         "device": used_dev,
     }
 

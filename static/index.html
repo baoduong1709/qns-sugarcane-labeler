@@ -197,7 +197,8 @@
       <button class="btn btn-outline" id="btn-undo">Hoàn tác <span class="kbd">^Z</span></button>
       <button class="btn btn-outline" id="btn-toggle-mask">Ẩn/Hiện <span class="kbd">H</span></button>
       <button class="btn btn-outline" id="btn-reset-zoom">Khớp <span class="kbd">R</span></button>
-      <button class="btn btn-outline" id="btn-predict-ai" title="Chạy Ensemble SegFormer-B4 + DINOv2-Base (Multi-Scale TTA + RGB Guided Filter + Lọc nhiễu)">Thử AI</button>
+      <button class="btn btn-outline" id="btn-predict-ai" title="Xem thử Ensemble SegFormer-B4 + DINOv2-Large 304M (không tự ghi đè nhãn đã lưu)">Thử AI</button>
+      <button class="btn btn-success" id="btn-save-now" title="Lưu nhãn đang hiện trên màn hình (kể cả kết quả vừa chạy Thử AI)">Lưu</button>
     </div>
   </header>
 
@@ -941,9 +942,15 @@
     document.getElementById('btn-clear-draft').onclick = clearDraft;
     document.getElementById('btn-clear-all').onclick = () => {
       if (!curImg || !maskBuf) return;
+      if (!confirm(`Xóa sạch toàn bộ nhãn đã lưu trên ảnh "${curImg.id}"?`)) return;
       pushUndo(); maskBuf.fill(0); instances = []; clearDraft();
       rebuildMaskCanvas(); draw(); saveCurrentMask();
       showToast('Đã xóa sạch nhãn trên ô ảnh này');
+    };
+    document.getElementById('btn-save-now').onclick = async () => {
+      if (!curImg || !maskBuf) return;
+      await saveCurrentMask();
+      showToast(`Đã lưu nhãn cho "${curImg.id}"!`);
     };
     document.getElementById('btn-fill-bg').onclick = () => {
       if (!curImg || !maskBuf) return;

@@ -1,6 +1,6 @@
-# QNS Sugarcane Smart Labeler (SAM + Ensemble SegFormer-B4 / DINOv2-Base Studio)
+# QNS Sugarcane Smart Labeler (SAM + 370M Ensemble SegFormer-B4 / DINOv2-Large Studio)
 
-Interactive collaborative labeling & continual fine-tuning studio for raw sugarcane stalk and leaf-trash segmentation, powered by **SAM (`facebook/sam-vit-base`)** for smart positive/negative click masking and a **150M-parameter Ensemble of SegFormer-B4 (64M) + DINOv2-Base (86M, ViT-B/14)** with Full-Res Edge Skip for high-precision GPU training & Multi-Scale TTA inference.
+Interactive collaborative labeling & continual fine-tuning studio for raw sugarcane stalk and leaf-trash segmentation, powered by **SAM (`facebook/sam-vit-base`)** for smart positive/negative click masking and a **370M-parameter Ensemble of SegFormer-B4 (64M) + DINOv2-Large (304M, ViT-L/14 with top 4 blocks unfrozen)** + Full-Res Edge Skip for high-precision GPU training & dual Multi-Scale TTA inference.
 
 ## Features
 - **Smart Click SAM (`S`)**: Left-click to select individual sugarcane stalks/leaves, right-click to exclude background gaps/spills, with selectable granularity (`Nhỏ (Cây)` / `Vừa` / `Lớn` / `Tự động`).
@@ -13,7 +13,7 @@ Interactive collaborative labeling & continual fine-tuning studio for raw sugarc
   1. `sugarcane` — Cây mía
   2. `leaf` — Lá mía (lá khô, bẹ lá, lá xanh, ngọn)
   3. `other` — Vật khác / nền (bê tông, kim loại, khe tối)
-- **Built-in Accuracy Boosters**: 1-click `Tô Vật khác (3)` background fill, automatic **Copy-Paste dense-pile synthesis** (360° rotation, multi-scale `0.3–0.95×`, contact shadows), **Full-Res Edge Skip (`1/2` + `1/1`)**, **3.5× Boundary-Weighted Focal-Dice Loss**, **Ensemble B4 + DINOv2-Base probability fusion (`0.62 / 0.38`)**, **Multi-Scale TTA (`0.85× / 1.0× / 1.25×`)**, **3-Channel RGB Color Guided Filter**, and **Geometric Speckle Filter** during `Thử AI`.
+- **Built-in Accuracy Boosters**: 1-click `Tô Vật khác (3)` background fill, 1-click `Lưu` button + delete confirmation, automatic **Copy-Paste dense-pile synthesis** (360° rotation, multi-scale `0.3–0.95×`, contact shadows), **Full-Res Edge Skip (`1/2` + `1/1`)**, **Lovász-Softmax + 3.5× Boundary-Weighted Focal Loss**, **50/50 Ensemble B4 + DINOv2-Large (370M) dual Multi-Scale TTA**, **3-Channel RGB Color Guided Filter**, and **Geometric Speckle Filter** during `Thử AI`.
 - **Media Upload**: Supports images (`.jpg`, `.png`, `.webp`) and videos (`.mp4`, `.avi`, `.mkv`, `.mov` — auto-extracts 6 evenly spaced frames).
 - **1-Click Export**: Exports `exports/coco_instances.json`, Ultralytics `exports/yolo_seg/` (`dataset.yaml` + polygon `.txt`), and `exports/semantic_masks/`.
 
