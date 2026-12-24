@@ -995,17 +995,30 @@
 
     document.getElementById('btn-predict-ai').onclick = async () => {
       if (!curImg) return;
+      const btn = document.getElementById('btn-predict-ai');
+      btn.disabled = true;
       showToast('Đang chạy model SegFormer-B2 chung trên GPU...');
-      const res = await fetch('/api/predict_model', {
-        method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ image_id: curImg.id }),
-      });
-      if (!res.ok) { const e = await res.json(); showToast(e.detail || 'Chưa có mô hình'); return; }
-      const d = await res.json();
-      pushUndo();
-      await loadMaskFromB64(d.mask_png_b64);
-      rebuildMaskCanvas(); draw(); updateLocalStats();
-      showToast(`Đã nạp kết quả Model v${d.model_version} (${d.ms} ms) — có thể dùng Cọ/SAM sửa lại ngay!`);
+      try {
+        const res = await fetch('/api/predict_model', {
+          method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ image_id: curImg.id }),
+        });
+        if (!res.ok) {
+          let msg = `Lỗi server (${res.status})`;
+          try { const e = await res.json(); if (e && e.detail) msg = e.detail; } catch (_) {}
+          showToast(msg);
+          return;
+        }
+        const d = await res.json();
+        pushUndo();
+        await loadMaskFromB64(d.mask_png_b64);
+        rebuildMaskCanvas(); draw(); updateLocalStats();
+        showToast(`Đã nạp kết quả Model v${d.model_version} (${d.ms} ms) — có thể dùng Cọ/SAM sửa lại ngay!`);
+      } catch (err) {
+        showToast('Không kết nối được server AI B2');
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     async function initImages(selectFilename = null) {

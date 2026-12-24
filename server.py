@@ -1,4 +1,5 @@
 import os
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:32")
 import io
 import gc
 import json
@@ -8,6 +9,7 @@ import shutil
 import base64
 import threading
 import random
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
@@ -22,7 +24,7 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from transformers import SamModel, SamProcessor, SegformerModel
+from transformers import SamModel, SamProcessor, SegformerConfig, SegformerModel
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -98,6 +100,31 @@ def get_model_summary():
 sam_proc = None
 sam_model = None
 emb_cache = {}
+b2_model = None
+b2_mtime = 0.0
+b2_device = None
+
+def _build_b2_config():
+    return SegformerConfig(
+        num_channels=3,
+        num_encoder_blocks=4,
+        depths=[3, 4, 6, 3],
+        sr_ratios=[8, 4, 2, 1],
+        hidden_sizes=[64, 128, 320, 512],
+        patch_sizes=[7, 3, 3, 3],
+        strides=[4, 2, 2, 2],
+        num_attention_heads=[1, 2, 5, 8],
+        mlp_ratios=[4, 4, 4, 4],
+        hidden_act="gelu",
+        hidden_dropout_prob=0.0,
+        attention_probs_dropout_prob=0.0,
+        classifier_dropout_prob=0.1,
+        initializer_range=0.02,
+        drop_path_rate=0.1,
+        layer_norm_eps=1e-6,
+        decoder_hidden_size=768,
+        reshape_last_stage=True,
+    )
 
 train_state = {
     "running": False,
@@ -113,9 +140,21 @@ train_state = {
     "error": None,
 }
 
+def unload_b2_model():
+    global b2_model, b2_mtime, b2_device
+    if b2_model is not None:
+        del b2_model
+        b2_model = None
+        b2_mtime = 0.0
+        b2_device = None
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
+
 def load_sam():
     global sam_proc, sam_model
     if sam_model is None:
+        unload_b2_model()
         print("[SAM] Loading facebook/sam-vit-base on", device)
         sam_proc = SamProcessor.from_pretrained("facebook/sam-vit-base")
         sam_model = SamModel.from_pretrained(
@@ -187,9 +226,12 @@ class StripPoolingDecoderB2(nn.Module):
         return self.out_head(torch.cat([x, torch.sigmoid(ph + pv) * x], dim=1))
 
 class SugarcaneSegFormerB2(nn.Module):
-    def __init__(self, num_classes=6):
+    def __init__(self, num_classes=6, pretrained=True):
         super().__init__()
-        self.encoder = SegformerModel.from_pretrained("nvidia/segformer-b2-finetuned-ade-512-512")
+        if pretrained:
+            self.encoder = SegformerModel.from_pretrained("nvidia/segformer-b2-finetuned-ade-512-512")
+        else:
+            self.encoder = SegformerModel(_build_b2_config())
         self.decoder = StripPoolingDecoderB2((64, 128, 320, 512), embed_dim=192, num_classes=num_classes)
 
     def forward(self, pixel_values):
@@ -578,15 +620,16 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
 
             train_state["labeled_images_used"] = len(pairs)
             unload_sam_for_training()
+            unload_b2_model()
 
             mean_t = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
             std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
 
-            model = SugarcaneSegFormerB2(num_classes=6).to(device)
             resuming = bool(continue_from_existing and ACTIVE_CKPT.exists())
+            model = SugarcaneSegFormerB2(num_classes=6, pretrained=(not resuming)).to(device)
             if resuming:
                 train_state["status"] = f"Đang nạp model hiện tại để train tiếp trên {len(pairs)} ảnh..."
-                model.load_state_dict(torch.load(str(ACTIVE_CKPT), map_location=device))
+                model.load_state_dict(torch.load(str(ACTIVE_CKPT), map_location=device, weights_only=True))
                 lr_enc, lr_dec = 6e-5, 3e-4
             else:
                 train_state["status"] = f"Đang train mới từ đầu trên {len(pairs)} ảnh..."
@@ -709,6 +752,85 @@ def get_train_status():
 class ModelPredictReq(BaseModel):
     image_id: str
 
+def _get_b2_model(target_dev: str):
+    global b2_model, b2_mtime, b2_device
+    mt = ACTIVE_CKPT.stat().st_mtime
+    if b2_model is None or b2_mtime != mt or b2_device != target_dev:
+        unload_b2_model()
+        print(f"[B2] Loading checkpoint on {target_dev}...", flush=True)
+        sd = torch.load(str(ACTIVE_CKPT), map_location="cpu", weights_only=True)
+        m = SugarcaneSegFormerB2(num_classes=6, pretrained=False)
+        m.load_state_dict(sd)
+        del sd
+        if target_dev == "cuda":
+            m = m.half().to("cuda")
+        else:
+            m = m.float().to("cpu")
+        m.eval()
+        b2_model = m
+        b2_mtime = mt
+        b2_device = target_dev
+        print(f"[B2] Ready on {target_dev}!", flush=True)
+    return b2_model
+
+def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
+    h0, w0 = rgb_full.shape[:2]
+    model = _get_b2_model(target_dev)
+    dtype = torch.float16 if target_dev == "cuda" else torch.float32
+    mean_t = torch.tensor([0.485, 0.456, 0.406], device=target_dev, dtype=dtype).view(1, 3, 1, 1)
+    std_t = torch.tensor([0.229, 0.224, 0.225], device=target_dev, dtype=dtype).view(1, 3, 1, 1)
+
+    t0 = time.perf_counter()
+    if target_dev == "cpu":
+        # Fast single-pass 512px max side on CPU fallback (~1s, tiny RAM)
+        sc = min(1.0, 512.0 / max(h0, w0))
+        nw = max(32, int(round(w0 * sc / 32) * 32))
+        nh = max(32, int(round(h0 * sc / 32) * 32))
+        inp = cv2.resize(rgb_full, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        x = (torch.from_numpy(inp).permute(2, 0, 1).unsqueeze(0).float() / 255.0 - mean_t) / std_t
+        with torch.no_grad():
+            logits = model(x)
+            pred_s = (torch.argmax(logits[:, 1:], dim=1)[0] + 1).byte().numpy()
+        pred = cv2.resize(pred_s, (w0, h0), interpolation=cv2.INTER_NEAREST)
+    else:
+        # Overlapping 448x448 tiled FP16 inference on GPU (matches training scale, <80 MB VRAM)
+        tile_sz = 448
+        stride = 384
+        acc = torch.zeros((5, h0, w0), dtype=torch.float32, device="cuda")
+        cnt = torch.zeros((1, h0, w0), dtype=torch.float32, device="cuda")
+        ys = _tile_starts(h0, min(tile_sz, h0), stride)
+        xs = _tile_starts(w0, min(tile_sz, w0), stride)
+        with torch.no_grad():
+            for y0 in ys:
+                y1 = min(h0, y0 + tile_sz)
+                th = y1 - y0
+                nh = int(np.ceil(th / 32) * 32)
+                for x0 in xs:
+                    x1 = min(w0, x0 + tile_sz)
+                    tw = x1 - x0
+                    nw = int(np.ceil(tw / 32) * 32)
+                    crop = rgb_full[y0:y1, x0:x1]
+                    crop_in = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nh != th or nw != tw) else crop
+                    xt = (torch.from_numpy(crop_in).to("cuda", non_blocking=True).permute(2, 0, 1).unsqueeze(0).to(dtype) / 255.0 - mean_t) / std_t
+                    out_lg = model(xt)[:, 1:].float()
+                    if nh != th or nw != tw:
+                        out_lg = F.interpolate(out_lg, size=(th, tw), mode="bilinear", align_corners=False)
+                    acc[:, y0:y1, x0:x1] += out_lg[0]
+                    cnt[:, y0:y1, x0:x1] += 1.0
+        pred = (torch.argmax(acc / cnt.clamp_min(1.0), dim=0) + 1).byte().cpu().numpy()
+        del acc, cnt
+        torch.cuda.synchronize()
+    ms = (time.perf_counter() - t0) * 1000.0
+    return pred, ms
+
+def _tile_starts(total_len: int, tile_sz: int, stride: int):
+    if total_len <= tile_sz:
+        return [0]
+    starts = list(range(0, total_len - tile_sz + 1, stride))
+    if starts[-1] != total_len - tile_sz:
+        starts.append(total_len - tile_sz)
+    return starts
+
 @app.post("/api/predict_model")
 def predict_with_trained_model(req: ModelPredictReq):
     if not ACTIVE_CKPT.exists():
@@ -718,37 +840,37 @@ def predict_with_trained_model(req: ModelPredictReq):
     if not matches:
         raise HTTPException(404, "Không tìm thấy ảnh")
     im = cv2.imread(str(matches[0]))
-    h0, w0 = im.shape[:2]
+    if im is None:
+        raise HTTPException(400, "Không đọc được file ảnh")
+    rgb_full = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
 
     with gpu_lock:
         if train_state["running"]:
             raise HTTPException(409, "GPU đang huấn luyện model mới, vui lòng đợi vài giây.")
         unload_sam_for_training()
-        mean_t = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
-        std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
-        model = SugarcaneSegFormerB2(num_classes=6).to(device)
-        model.load_state_dict(torch.load(str(ACTIVE_CKPT), map_location=device))
-        model.eval()
+        used_dev = device
+        try:
+            pred, ms = _run_b2_inference(rgb_full, device)
+        except Exception as e_gpu:
+            print(f"[B2] Error on {device}: {e_gpu}", flush=True)
+            traceback.print_exc()
+            unload_b2_model()
+            if device == "cuda":
+                print("[B2] Falling back to CPU due to low Windows commit memory / CUDA error...", flush=True)
+                try:
+                    used_dev = "cpu"
+                    pred, ms = _run_b2_inference(rgb_full, "cpu")
+                except Exception as e_cpu:
+                    traceback.print_exc()
+                    unload_b2_model()
+                    raise HTTPException(500, f"Lỗi chạy AI B2: {e_cpu}")
+            else:
+                raise HTTPException(500, f"Lỗi chạy AI B2: {e_gpu}")
 
-        nw, nh = int(np.ceil(w0 / 32) * 32), int(np.ceil(h0 / 32) * 32)
-        inp = cv2.resize(im, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        rgb = cv2.cvtColor(inp, cv2.COLOR_BGR2RGB)
-        t0 = time.perf_counter()
-        x = (torch.from_numpy(rgb).to(device).permute(2, 0, 1).unsqueeze(0).float() / 255.0 - mean_t) / std_t
-        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
-            logits = model(x)
-            pred_s = (torch.argmax(logits[:, 1:], dim=1)[0] + 1).byte().cpu().numpy()
-        if device == "cuda": torch.cuda.synchronize()
-        ms = (time.perf_counter() - t0) * 1000.0
-        del model
-        gc.collect()
-        if device == "cuda": torch.cuda.empty_cache()
-
-    pred = cv2.resize(pred_s, (w0, h0), interpolation=cv2.INTER_NEAREST)
     ok, buf = cv2.imencode(".png", pred)
     b64 = base64.b64encode(buf.tobytes()).decode("ascii")
     m_info = get_model_summary()
-    return {"ok": True, "mask_png_b64": b64, "ms": round(ms, 1), "model_version": m_info["version"]}
+    return {"ok": True, "mask_png_b64": b64, "ms": round(ms, 1), "model_version": m_info["version"], "device": used_dev}
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
