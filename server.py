@@ -628,21 +628,143 @@ def export_dataset():
     }
 
 class TrainReq(BaseModel):
-    steps: int = 160
+    steps: int = 200
     continue_from_existing: bool = True
     trained_by: str = "Thành viên"
+
+def _extract_cutouts_and_bgs(pairs):
+    """Extract clean isolated foreground cutouts (classes 1..4) and background patches (class 5)
+    for realistic dense-pile Copy-Paste synthesis."""
+    cutouts = {1: [], 2: [], 3: [], 4: []}
+    bg_patches = []
+    for im, mk in pairs:
+        h, w = im.shape[:2]
+        # Sample clean background patches if class 5 is present
+        if (mk == 5).mean() > 0.25:
+            bg_mask = (mk == 5).astype(np.uint8)
+            for _ in range(16):
+                ps = min(256, h, w)
+                y0 = random.randint(0, h - ps)
+                x0 = random.randint(0, w - ps)
+                if bg_mask[y0:y0+ps, x0:x0+ps].mean() > 0.85:
+                    bg_patches.append(im[y0:y0+ps, x0:x0+ps].copy())
+                    if len(bg_patches) >= 12:
+                        break
+        for cid in (1, 2, 3, 4):
+            bin_m = (mk == cid).astype(np.uint8)
+            if bin_m.sum() < 250:
+                continue
+            n_lbl, lbl_map, stats, _ = cv2.connectedComponentsWithStats(bin_m)
+            for lid in range(1, n_lbl):
+                area = int(stats[lid, cv2.CC_STAT_AREA])
+                if area < 300:
+                    continue
+                x = int(stats[lid, cv2.CC_STAT_LEFT])
+                y = int(stats[lid, cv2.CC_STAT_TOP])
+                bw = int(stats[lid, cv2.CC_STAT_WIDTH])
+                bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
+                # Slight 1px erosion avoids concrete border halo when pasting onto dense piles
+                sub_m = (lbl_map[y:y+bh, x:x+bw] == lid).astype(np.uint8)
+                if min(bw, bh) >= 12:
+                    sub_m = cv2.erode(sub_m, np.ones((3, 3), np.uint8), iterations=1)
+                if sub_m.sum() < 150:
+                    continue
+                cutouts[cid].append((im[y:y+bh, x:x+bw].copy(), sub_m, cid))
+    return cutouts, bg_patches
+
+def _rotate_scale_cutout(patch_bgr, patch_m, scale: float, angle_deg: float):
+    h, w = patch_bgr.shape[:2]
+    nh = max(6, int(round(h * scale)))
+    nw = max(6, int(round(w * scale)))
+    p_img = cv2.resize(patch_bgr, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+    p_msk = cv2.resize(patch_m, (nw, nh), interpolation=cv2.INTER_NEAREST)
+    rad = np.deg2rad(angle_deg)
+    ca, sa = abs(np.cos(rad)), abs(np.sin(rad))
+    out_w = max(8, int(round(nw * ca + nh * sa)))
+    out_h = max(8, int(round(nw * sa + nh * ca)))
+    M = cv2.getRotationMatrix2D((nw / 2.0, nh / 2.0), angle_deg, 1.0)
+    M[0, 2] += (out_w - nw) / 2.0
+    M[1, 2] += (out_h - nh) / 2.0
+    r_img = cv2.warpAffine(p_img, M, (out_w, out_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    r_msk = cv2.warpAffine(p_msk, M, (out_w, out_h), flags=cv2.INTER_NEAREST, borderValue=0)
+    return r_img, r_msk
+
+def _make_dense_copypaste_crop(crop_sz: int, cutouts: dict, bg_patches: list):
+    """Synthesize a realistic tangled sugarcane + leaf trash pile with 100% pixel-accurate mask."""
+    if bg_patches:
+        bg = cv2.resize(random.choice(bg_patches), (crop_sz, crop_sz), interpolation=cv2.INTER_LINEAR)
+        # Darken base to mimic deep shadows/crevices inside a real cane pile
+        shade = random.uniform(0.22, 0.92)
+        canvas = np.clip(bg.astype(np.float32) * shade, 0, 255).astype(np.uint8)
+    else:
+        val = random.randint(25, 95)
+        canvas = np.full((crop_sz, crop_sz, 3), val, dtype=np.uint8)
+    mask = np.full((crop_sz, crop_sz), 5, dtype=np.uint8)
+
+    avail = [cid for cid in (1, 2, 3, 4) if cutouts[cid]]
+    if not avail:
+        return canvas, mask
+
+    # Realistic pile composition: mostly dry leaves as clutter bed + crisscrossing stalks + scattered green leaves
+    # Base density varies between moderate (showing concrete) and dense (almost full cane pile)
+    n_items = random.randint(16, 36)
+    base_weights = {1: 0.22, 2: 0.20, 3: 0.44, 4: 0.14}
+    c_weights = [base_weights[c] for c in avail]
+
+    # Put dry leaves slightly earlier so stalks naturally lie both over & under dry leaves
+    chosen = random.choices(avail, weights=c_weights, k=n_items)
+    chosen.sort(key=lambda c: (0 if c == 3 else 1) + random.uniform(0, 1.2))
+
+    for cid in chosen:
+        p_bgr, p_m, _ = random.choice(cutouts[cid])
+        # Scale down macro cutouts (0.30x..0.95x) so stalks/leaves match medium-close & wide pile camera distances
+        sc = random.uniform(0.30, 0.95)
+        ang = random.uniform(0.0, 360.0)
+        r_img, r_msk = _rotate_scale_cutout(p_bgr, p_m, sc, ang)
+        rh, rw = r_msk.shape[:2]
+
+        # Random placement (allow partial overhang past edges for natural framing)
+        cx = random.randint(-rw // 3, crop_sz - rw // 3)
+        cy = random.randint(-rh // 3, crop_sz - rh // 3)
+        x0, y0 = max(0, cx), max(0, cy)
+        x1, y1 = min(crop_sz, cx + rw), min(crop_sz, cy + rh)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        sx0, sy0 = x0 - cx, y0 - cy
+        sx1, sy1 = sx0 + (x1 - x0), sy0 + (y1 - y0)
+
+        m_sl = r_msk[sy0:sy1, sx0:sx1]
+        if m_sl.sum() < 25:
+            continue
+        img_sl = r_img[sy0:sy1, sx0:sx1].astype(np.float32)
+        # Per-object illumination variation (shaded lower cane vs bright top cane)
+        gain = random.uniform(0.72, 1.20)
+        bias = random.uniform(-10.0, 10.0)
+        img_sl = np.clip(img_sl * gain + bias, 0, 255).astype(np.uint8)
+
+        # Subtle contact shadow directly around pasted object for natural 3D depth
+        dil = cv2.dilate(m_sl, np.ones((5, 5), np.uint8), iterations=1)
+        shadow_ring = (dil > 0) & (m_sl == 0)
+        roi = canvas[y0:y1, x0:x1]
+        if shadow_ring.any():
+            roi[shadow_ring] = (roi[shadow_ring].astype(np.float32) * 0.68).astype(np.uint8)
+        fg = m_sl > 0
+        roi[fg] = img_sl[fg]
+        mask[y0:y1, x0:x1][fg] = cid
+
+    return canvas, mask
 
 def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: str):
     global train_state
     t_start = time.perf_counter()
-    model = opt = sched = scaler = pairs = None
+    model = opt = sched = scaler = pairs = cutouts = bg_patches = None
     with gpu_lock:
         try:
             train_state.update({
                 "running": True, "step": 0, "total_steps": total_steps,
                 "loss": None, "trained_by": trained_by,
                 "mode": "continue" if (continue_from_existing and ACTIVE_CKPT.exists()) else "scratch",
-                "status": "Đang gom toàn bộ nhãn của cả nhóm...", "error": None,
+                "status": "Đang gom toàn bộ nhãn & trích mẫu Copy-Paste...", "error": None,
             })
             pairs = []
             with io_lock:
@@ -657,6 +779,12 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
 
             if len(pairs) == 0:
                 raise RuntimeError("Chưa có ảnh nào được vẽ nhãn (cần vẽ ít nhất 1 ảnh trước khi train).")
+
+            cutouts, bg_patches = _extract_cutouts_and_bgs(pairs)
+            n_fg_classes = sum(1 for cid in (1, 2, 3, 4) if cutouts[cid])
+            n_cutouts = sum(len(v) for v in cutouts.values())
+            use_copypaste = (n_fg_classes >= 2 and n_cutouts >= 4)
+            print(f"[Train] Pairs={len(pairs)}, cutouts={n_cutouts} across {n_fg_classes} fg classes, copy_paste={use_copypaste}", flush=True)
 
             train_state["labeled_images_used"] = len(pairs)
             unload_sam_for_training()
@@ -676,7 +804,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                 model.load_state_dict(sd)
                 del sd
                 gc.collect()
-                lr_enc, lr_dec = 6e-5, 3e-4
+                lr_enc, lr_dec = 7e-5, 3.5e-4
             else:
                 train_state["status"] = f"Đang train mới từ đầu trên {len(pairs)} ảnh..."
                 lr_enc, lr_dec = 1.2e-4, 7e-4
@@ -688,7 +816,8 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             ], weight_decay=1e-2)
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=8e-6)
             scaler = torch.amp.GradScaler("cuda") if device == "cuda" else None
-            cls_w = torch.tensor([0.0, 1.8, 2.0, 1.0, 1.3, 1.0], device=device)
+            # Balanced class weights (prevent over-predicting dark stalk vs dry leaf)
+            cls_w = torch.tensor([0.0, 1.35, 1.30, 1.25, 1.45, 0.90], device=device)
 
             # Low-memory micro-batch=2 x accum=2 (effective batch=4) + reusable buffers
             crop_sz = 384
@@ -698,29 +827,40 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             yb_np = np.empty((micro_bs, crop_sz, crop_sz), dtype=np.int64)
 
             model.train()
-            mode_lbl = "Train tiếp (Fine-tune)" if resuming else "Train mới"
-            train_state["status"] = f"{mode_lbl} trên {len(pairs)} ảnh..."
+            mode_lbl = "Train tiếp + Copy-Paste" if (resuming and use_copypaste) else ("Train tiếp" if resuming else "Train mới")
+            train_state["status"] = f"{mode_lbl} ({len(pairs)} ảnh · {n_cutouts} mẫu ghép)..."
             for step in range(1, total_steps + 1):
                 opt.zero_grad(set_to_none=True)
                 step_loss = 0.0
                 for _ac in range(accum_steps):
                     for bi in range(micro_bs):
-                        im, mk = random.choice(pairs)
-                        h, w = im.shape[:2]
-                        if h < crop_sz or w < crop_sz:
-                            sc = max(crop_sz / h, crop_sz / w) * 1.05
-                            im = cv2.resize(im, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_LINEAR)
-                            mk = cv2.resize(mk, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_NEAREST)
-                            h, w = im.shape[:2]
-                        y0 = random.randint(0, h - crop_sz)
-                        x0 = random.randint(0, w - crop_sz)
-                        ic, mc = im[y0:y0+crop_sz, x0:x0+crop_sz], mk[y0:y0+crop_sz, x0:x0+crop_sz]
-                        if random.random() < 0.5: ic, mc = cv2.flip(ic, 1), cv2.flip(mc, 1)
-                        if random.random() < 0.3: ic, mc = cv2.flip(ic, 0), cv2.flip(mc, 0)
+                        if use_copypaste and random.random() < 0.65:
+                            ic, mc = _make_dense_copypaste_crop(crop_sz, cutouts, bg_patches)
+                        else:
+                            im, mk = random.choice(pairs)
+                            # Multi-scale zoom (0.55x .. 1.30x) so model generalizes across camera distances
+                            sc = random.uniform(0.55, 1.30)
+                            h0, w0 = im.shape[:2]
+                            nh = max(crop_sz + 4, int(round(h0 * sc)))
+                            nw = max(crop_sz + 4, int(round(w0 * sc)))
+                            im_s = cv2.resize(im, (nw, nh), interpolation=cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR)
+                            mk_s = cv2.resize(mk, (nw, nh), interpolation=cv2.INTER_NEAREST)
+                            y0 = random.randint(0, nh - crop_sz)
+                            x0 = random.randint(0, nw - crop_sz)
+                            ic = im_s[y0:y0+crop_sz, x0:x0+crop_sz]
+                            mc = mk_s[y0:y0+crop_sz, x0:x0+crop_sz]
+                            # Random 90-degree rotations so horizontal/vertical specimens generalize to all angles
+                            k_rot = random.randint(0, 3)
+                            if k_rot > 0:
+                                ic = np.rot90(ic, k_rot)
+                                mc = np.rot90(mc, k_rot)
+                            if random.random() < 0.5: ic, mc = cv2.flip(ic, 1), cv2.flip(mc, 1)
+                            if random.random() < 0.3: ic, mc = cv2.flip(ic, 0), cv2.flip(mc, 0)
+
                         rgb_c = cv2.cvtColor(ic, cv2.COLOR_BGR2RGB).astype(np.float32)
-                        if random.random() < 0.5:
-                            rgb_c *= random.uniform(0.88, 1.12)
-                            rgb_c += random.uniform(-12.0, 12.0)
+                        if random.random() < 0.6:
+                            rgb_c *= random.uniform(0.84, 1.16)
+                            rgb_c += random.uniform(-14.0, 14.0)
                             np.clip(rgb_c, 0.0, 255.0, out=rgb_c)
                         rgb_c *= (1.0 / 255.0)
                         xb_np[bi] = rgb_c.transpose(2, 0, 1)
@@ -730,15 +870,18 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                     yb = torch.from_numpy(yb_np).to(device, non_blocking=True)
                     with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
                         logits = model(xb)
-                        ce = F.cross_entropy(logits, yb, weight=cls_w, ignore_index=0)
-                        valid = (yb > 0)
+                        # Focal-modulated Cross-Entropy (gamma=1.5) focuses hard on stalk-vs-dry-leaf boundaries
+                        ce_raw = F.cross_entropy(logits, yb, weight=cls_w, ignore_index=0, reduction="none")
+                        pt = torch.exp(-ce_raw)
+                        valid_f = (yb > 0).float()
+                        focal = (((1.0 - pt) ** 1.5) * ce_raw * valid_f).sum() / valid_f.sum().clamp_min(1.0)
                         probs = F.softmax(logits, dim=1)
                         oh = F.one_hot(yb.clamp(0, 5), num_classes=6).permute(0, 3, 1, 2).float()
-                        vm = valid.unsqueeze(1).float()
+                        vm = valid_f.unsqueeze(1)
                         inter = (probs[:, 1:] * oh[:, 1:] * vm).sum(dim=(0, 2, 3))
                         denom = (probs[:, 1:] * vm).sum(dim=(0, 2, 3)) + (oh[:, 1:] * vm).sum(dim=(0, 2, 3)) + 1e-5
                         dice = 1.0 - (2.0 * inter / denom).mean()
-                        loss = (ce + 0.7 * dice) / accum_steps
+                        loss = (focal + 0.8 * dice) / accum_steps
 
                     if scaler is not None:
                         scaler.scale(loss).backward()
@@ -795,7 +938,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             train_state["error"] = str(e)
             train_state["status"] = f"Lỗi: {e}"
         finally:
-            model = opt = sched = scaler = pairs = None
+            model = opt = sched = scaler = pairs = cutouts = bg_patches = None
             gc.collect()
             if device == "cuda":
                 torch.cuda.empty_cache()
@@ -861,7 +1004,7 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
             pred_s = (torch.argmax(logits[:, 1:], dim=1)[0] + 1).byte().numpy()
         pred = cv2.resize(pred_s, (w0, h0), interpolation=cv2.INTER_NEAREST)
     else:
-        # Overlapping 448x448 tiled FP16 inference on GPU (matches training scale, <80 MB VRAM)
+        # Overlapping 448x448 tiled FP16 inference + 3-way Flip TTA (orig + H-flip + V-flip) for crisp edges
         tile_sz = 448
         stride = 384
         acc = torch.zeros((5, h0, w0), dtype=torch.float32, device="cuda")
@@ -880,7 +1023,14 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
                     crop = rgb_full[y0:y1, x0:x1]
                     crop_in = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nh != th or nw != tw) else crop
                     xt = (torch.from_numpy(crop_in).to("cuda", non_blocking=True).permute(2, 0, 1).unsqueeze(0).to(dtype) / 255.0 - mean_t) / std_t
-                    out_lg = model(xt)[:, 1:].float()
+                    # Batch original + horizontal flip + vertical flip in one GPU pass (TTA)
+                    xb_tta = torch.cat([xt, torch.flip(xt, dims=[3]), torch.flip(xt, dims=[2])], dim=0)
+                    out_tta = model(xb_tta)[:, 1:].float()
+                    out_lg = (
+                        out_tta[0:1]
+                        + torch.flip(out_tta[1:2], dims=[3])
+                        + torch.flip(out_tta[2:3], dims=[2])
+                    ) / 3.0
                     if nh != th or nw != tw:
                         out_lg = F.interpolate(out_lg, size=(th, tw), mode="bilinear", align_corners=False)
                     acc[:, y0:y1, x0:x1] += out_lg[0]

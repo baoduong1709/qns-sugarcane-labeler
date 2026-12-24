@@ -231,7 +231,13 @@
     <!-- RIGHT: CLASSES, SAM CONTROLS, STATS, EXPORT & TRAIN -->
     <aside class="sidebar-right">
       <div class="sec">
-        <div class="sec-title"><span>1. Chọn lớp nhãn (phím 1–5)</span><span class="tabular" id="cov-badge">Phủ 0%</span></div>
+        <div class="sec-title">
+          <span>1. Lớp nhãn (1–5)</span>
+          <span class="row" style="gap:5px;white-space:nowrap">
+            <button class="btn" style="padding:1px 6px;font-size:10.5px;background:var(--bg);border:1px solid var(--border);color:var(--text)" id="btn-fill-bg" title="Tô toàn bộ vùng chưa gán nhãn thành lớp 5 (Nền / kim loại)">Tô Nền (5)</button>
+            <span class="tabular" id="cov-badge">Phủ 0%</span>
+          </span>
+        </div>
         <div style="display:flex;flex-direction:column;gap:5px" id="class-list"></div>
       </div>
 
@@ -930,6 +936,16 @@
       rebuildMaskCanvas(); draw(); saveCurrentMask();
       showToast('Đã xóa sạch nhãn trên ô ảnh này');
     };
+    document.getElementById('btn-fill-bg').onclick = () => {
+      if (!curImg || !maskBuf) return;
+      pushUndo();
+      let filled = 0;
+      for (let i = 0; i < maskBuf.length; i++) {
+        if (maskBuf[i] === 0) { maskBuf[i] = 5; filled++; }
+      }
+      rebuildMaskCanvas(); draw(); saveCurrentMask();
+      showToast(`Đã tô ${Math.round(filled / maskBuf.length * 100)}% vùng trống thành lớp 5 (Nền / kim loại)`);
+    };
 
     document.getElementById('file-upload').onchange = async (e) => {
       const file = e.target.files[0]; if (!file) return;
@@ -972,7 +988,7 @@
       const cont = document.getElementById('chk-continue').checked;
       const res = await fetch('/api/train', {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ steps: 160, continue_from_existing: cont, trained_by: getUserName() }),
+        body: JSON.stringify({ steps: 200, continue_from_existing: cont, trained_by: getUserName() }),
       });
       const d = await res.json();
       showToast(d.message);
