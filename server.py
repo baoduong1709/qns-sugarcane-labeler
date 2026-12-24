@@ -34,7 +34,7 @@ INST_DIR = DATA_DIR / "instances"
 EXPORT_DIR = ROOT / "exports"
 VERSIONS_DIR = EXPORT_DIR / "model_versions"
 STATIC_DIR = ROOT / "static"
-ACTIVE_CKPT = EXPORT_DIR / "sugarcane_handlabeled_b2.pt"
+ACTIVE_CKPT = EXPORT_DIR / "sugarcane_handlabeled_b4.pt"
 HISTORY_FILE = EXPORT_DIR / "model_history.json"
 
 for d in [IMG_DIR, MASK_DIR, INST_DIR, EXPORT_DIR, VERSIONS_DIR, STATIC_DIR]:
@@ -103,11 +103,11 @@ b2_model = None
 b2_mtime = 0.0
 b2_device = None
 
-def _build_b2_config():
+def _build_b4_config():
     return SegformerConfig(
         num_channels=3,
         num_encoder_blocks=4,
-        depths=[3, 4, 6, 3],
+        depths=[3, 8, 27, 3],
         sr_ratios=[8, 4, 2, 1],
         hidden_sizes=[64, 128, 320, 512],
         patch_sizes=[7, 3, 3, 3],
@@ -227,13 +227,13 @@ class StripPoolingDecoderB2(nn.Module):
         pv = F.interpolate(self.conv_v(F.adaptive_avg_pool2d(x, (1, w))), size=(h, w), mode="bilinear", align_corners=False)
         return self.feat_head(torch.cat([x, torch.sigmoid(ph + pv) * x], dim=1))
 
-class SugarcaneSegFormerB2(nn.Module):
+class SugarcaneSegFormerB4(nn.Module):
     def __init__(self, num_classes=NUM_CLASSES, pretrained=True):
         super().__init__()
         if pretrained:
-            self.encoder = SegformerModel.from_pretrained("nvidia/segformer-b2-finetuned-ade-512-512")
+            self.encoder = SegformerModel.from_pretrained("nvidia/segformer-b4-finetuned-ade-512-512")
         else:
-            self.encoder = SegformerModel(_build_b2_config())
+            self.encoder = SegformerModel(_build_b4_config())
         self.decoder = StripPoolingDecoderB2((64, 128, 320, 512), embed_dim=192)
         # Full-Res Detail Skip branches: capture crisp 1/2-res & 1/1-res stalk/leaf boundaries directly from RGB
         self.stem_full = nn.Sequential(
@@ -664,7 +664,7 @@ def export_dataset():
     }
 
 class TrainReq(BaseModel):
-    steps: int = 200
+    steps: int = 360
     continue_from_existing: bool = True
     trained_by: str = "Thành viên"
 
@@ -832,17 +832,17 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
 
             resuming = bool(continue_from_existing and ACTIVE_CKPT.exists())
-            model = SugarcaneSegFormerB2(num_classes=NUM_CLASSES, pretrained=(not resuming))
+            model = SugarcaneSegFormerB4(num_classes=NUM_CLASSES, pretrained=(not resuming))
             if resuming:
-                train_state["status"] = f"Đang nạp model hiện tại để train tiếp trên {len(pairs)} ảnh..."
+                train_state["status"] = f"Đang nạp SegFormer-B4 hiện tại để train tiếp trên {len(pairs)} ảnh..."
                 sd = torch.load(str(ACTIVE_CKPT), map_location="cpu", weights_only=True)
                 model.load_state_dict(sd)
                 del sd
                 gc.collect()
-                lr_enc, lr_dec = 7e-5, 3.5e-4
+                lr_enc, lr_dec = 4.5e-5, 2.5e-4
             else:
-                train_state["status"] = f"Đang train mới từ đầu trên {len(pairs)} ảnh..."
-                lr_enc, lr_dec = 1.2e-4, 7e-4
+                train_state["status"] = f"Đang train mới SegFormer-B4 trên {len(pairs)} ảnh..."
+                lr_enc, lr_dec = 9e-5, 6e-4
             model = model.to(device)
 
             head_params = (
@@ -900,6 +900,8 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                             if random.random() < 0.3: ic, mc = cv2.flip(ic, 0), cv2.flip(mc, 0)
 
                         rgb_c = cv2.cvtColor(ic, cv2.COLOR_BGR2RGB).astype(np.float32)
+                        if random.random() < 0.15:
+                            rgb_c = cv2.GaussianBlur(rgb_c, (3, 3), 0)
                         if random.random() < 0.6:
                             rgb_c *= random.uniform(0.84, 1.16)
                             rgb_c += random.uniform(-14.0, 14.0)
@@ -937,12 +939,15 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                     step_loss += float(loss.item())
 
                 if scaler is not None:
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     old_scale = scaler.get_scale()
                     scaler.step(opt)
                     scaler.update()
                     if scaler.get_scale() >= old_scale:
                         sched.step()
                 else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     opt.step()
                     sched.step()
 
@@ -997,7 +1002,7 @@ def start_train(req: TrainReq):
         return {"ok": False, "message": "Hệ thống đang huấn luyện model chung, vui lòng đợi xong."}
     th = threading.Thread(
         target=_train_worker,
-        args=(max(40, min(400, req.steps)), req.continue_from_existing, (req.trained_by or "Thành viên")[:28]),
+        args=(max(40, min(600, req.steps)), req.continue_from_existing, (req.trained_by or "Thành viên")[:28]),
         daemon=True,
     )
     th.start()
@@ -1015,9 +1020,9 @@ def _get_b2_model(target_dev: str):
     mt = ACTIVE_CKPT.stat().st_mtime
     if b2_model is None or b2_mtime != mt or b2_device != target_dev:
         unload_b2_model()
-        print(f"[B2] Loading checkpoint on {target_dev}...", flush=True)
+        print(f"[B4] Loading SegFormer-B4 checkpoint on {target_dev}...", flush=True)
         sd = torch.load(str(ACTIVE_CKPT), map_location="cpu", weights_only=True)
-        m = SugarcaneSegFormerB2(num_classes=NUM_CLASSES, pretrained=False)
+        m = SugarcaneSegFormerB4(num_classes=NUM_CLASSES, pretrained=False)
         m.load_state_dict(sd)
         del sd
         if target_dev == "cuda":
@@ -1028,31 +1033,91 @@ def _get_b2_model(target_dev: str):
         b2_model = m
         b2_mtime = mt
         b2_device = target_dev
-        print(f"[B2] Ready on {target_dev}!", flush=True)
+        print(f"[B4] Ready on {target_dev}!", flush=True)
     return b2_model
 
-def _guided_filter_gray(I: np.ndarray, p: np.ndarray, r: int = 4, eps: float = 1.5e-3):
-    """Fast edge-preserving Guided Filter (He et al.) using OpenCV boxFilter (~3ms per channel)."""
+def _guided_filter_rgb_precompute(rgb_f: np.ndarray, r: int = 4, eps: float = 1e-3):
+    """Precompute 3x3 inverse color covariance per pixel for exact 3-channel Color Guided Filter (He et al.)."""
     k = (2 * r + 1, 2 * r + 1)
-    mean_I = cv2.boxFilter(I, cv2.CV_32F, k)
-    mean_p = cv2.boxFilter(p, cv2.CV_32F, k)
-    mean_Ip = cv2.boxFilter(I * p, cv2.CV_32F, k)
-    cov_Ip = mean_Ip - mean_I * mean_p
-    mean_II = cv2.boxFilter(I * I, cv2.CV_32F, k)
-    var_I = mean_II - mean_I * mean_I
-    a = cov_Ip / (var_I + eps)
-    b = mean_p - a * mean_I
-    mean_a = cv2.boxFilter(a, cv2.CV_32F, k)
-    mean_b = cv2.boxFilter(b, cv2.CV_32F, k)
-    return mean_a * I + mean_b
+    Ir, Ig, Ib = rgb_f[:, :, 0], rgb_f[:, :, 1], rgb_f[:, :, 2]
+    mr = cv2.boxFilter(Ir, cv2.CV_32F, k)
+    mg = cv2.boxFilter(Ig, cv2.CV_32F, k)
+    mb = cv2.boxFilter(Ib, cv2.CV_32F, k)
+    vrr = cv2.boxFilter(Ir * Ir, cv2.CV_32F, k) - mr * mr + eps
+    vrg = cv2.boxFilter(Ir * Ig, cv2.CV_32F, k) - mr * mg
+    vrb = cv2.boxFilter(Ir * Ib, cv2.CV_32F, k) - mr * mb
+    vgg = cv2.boxFilter(Ig * Ig, cv2.CV_32F, k) - mg * mg + eps
+    vgb = cv2.boxFilter(Ig * Ib, cv2.CV_32F, k) - mg * mb
+    vbb = cv2.boxFilter(Ib * Ib, cv2.CV_32F, k) - mb * mb + eps
+    # Symmetric 3x3 inverse via cofactors
+    c00 = vgg * vbb - vgb * vgb
+    c01 = vrb * vgb - vrg * vbb
+    c02 = vrg * vgb - vrb * vgg
+    c11 = vrr * vbb - vrb * vrb
+    c12 = vrg * vrb - vrr * vgb
+    c22 = vrr * vgg - vrg * vrg
+    det = vrr * c00 + vrg * c01 + vrb * c02 + 1e-12
+    inv = (c00 / det, c01 / det, c02 / det, c11 / det, c12 / det, c22 / det)
+    return k, (Ir, Ig, Ib), (mr, mg, mb), inv
 
 def _snap_probs_to_rgb_edges(probs_chw: np.ndarray, rgb_full: np.ndarray):
-    """Refine soft class probabilities so borders snap tightly onto real RGB stalk/leaf edges."""
-    guide = cv2.cvtColor(rgb_full, cv2.COLOR_RGB2GRAY).astype(np.float32) * (1.0 / 255.0)
+    """Refine soft class probabilities using 3-channel RGB Color Guided Filter so borders snap to both
+    color transitions (pale-green stalk vs tan dry leaf) AND luminance edges."""
+    rgb_f = rgb_full.astype(np.float32) * (1.0 / 255.0)
+    k, (Ir, Ig, Ib), (mr, mg, mb), (i00, i01, i02, i11, i12, i22) = _guided_filter_rgb_precompute(rgb_f, r=4, eps=1.2e-3)
     refined = np.empty_like(probs_chw, dtype=np.float32)
     for c in range(probs_chw.shape[0]):
-        refined[c] = _guided_filter_gray(guide, probs_chw[c].astype(np.float32), r=4, eps=1.5e-3)
+        p = probs_chw[c].astype(np.float32)
+        mp = cv2.boxFilter(p, cv2.CV_32F, k)
+        cr = cv2.boxFilter(Ir * p, cv2.CV_32F, k) - mr * mp
+        cg = cv2.boxFilter(Ig * p, cv2.CV_32F, k) - mg * mp
+        cb = cv2.boxFilter(Ib * p, cv2.CV_32F, k) - mb * mp
+        ar = i00 * cr + i01 * cg + i02 * cb
+        ag = i01 * cr + i11 * cg + i12 * cb
+        ab = i02 * cr + i12 * cg + i22 * cb
+        b = mp - ar * mr - ag * mg - ab * mb
+        refined[c] = (
+            cv2.boxFilter(ar, cv2.CV_32F, k) * Ir
+            + cv2.boxFilter(ag, cv2.CV_32F, k) * Ig
+            + cv2.boxFilter(ab, cv2.CV_32F, k) * Ib
+            + cv2.boxFilter(b, cv2.CV_32F, k)
+        )
     return (np.argmax(refined, axis=0) + 1).astype(np.uint8)
+
+def _tiled_cuda_scale_logits(model, rgb_in: np.ndarray, mean_t, std_t, dtype, three_way: bool = False):
+    hs, ws = rgb_in.shape[:2]
+    tile_sz = 448
+    stride = 384
+    acc = torch.zeros((NUM_CLASSES - 1, hs, ws), dtype=torch.float32, device="cuda")
+    cnt = torch.zeros((1, hs, ws), dtype=torch.float32, device="cuda")
+    ys = _tile_starts(hs, min(tile_sz, hs), stride)
+    xs = _tile_starts(ws, min(tile_sz, ws), stride)
+    for y0 in ys:
+        y1 = min(hs, y0 + tile_sz)
+        th = y1 - y0
+        nh = int(np.ceil(th / 32) * 32)
+        for x0 in xs:
+            x1 = min(ws, x0 + tile_sz)
+            tw = x1 - x0
+            nw = int(np.ceil(tw / 32) * 32)
+            crop = rgb_in[y0:y1, x0:x1]
+            crop_in = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nh != th or nw != tw) else crop
+            xt = (torch.from_numpy(crop_in).to("cuda", non_blocking=True).permute(2, 0, 1).unsqueeze(0).to(dtype) / 255.0 - mean_t) / std_t
+            if three_way:
+                xb_tta = torch.cat([xt, torch.flip(xt, dims=[3]), torch.flip(xt, dims=[2])], dim=0)
+                out_tta = model(xb_tta)[:, 1:].float()
+                out_lg = (out_tta[0:1] + torch.flip(out_tta[1:2], dims=[3]) + torch.flip(out_tta[2:3], dims=[2])) / 3.0
+            else:
+                xb_tta = torch.cat([xt, torch.flip(xt, dims=[3])], dim=0)
+                out_tta = model(xb_tta)[:, 1:].float()
+                out_lg = (out_tta[0:1] + torch.flip(out_tta[1:2], dims=[3])) * 0.5
+            if nh != th or nw != tw:
+                out_lg = F.interpolate(out_lg, size=(th, tw), mode="bilinear", align_corners=False)
+            acc[:, y0:y1, x0:x1] += out_lg[0]
+            cnt[:, y0:y1, x0:x1] += 1.0
+    out = acc / cnt.clamp_min(1.0)
+    del acc, cnt
+    return out
 
 def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
     h0, w0 = rgb_full.shape[:2]
@@ -1063,7 +1128,6 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
 
     t0 = time.perf_counter()
     if target_dev == "cpu":
-        # Fast single-pass 512px max side on CPU fallback (~1s, tiny RAM)
         sc = min(1.0, 512.0 / max(h0, w0))
         nw = max(32, int(round(w0 * sc / 32) * 32))
         nh = max(32, int(round(h0 * sc / 32) * 32))
@@ -1075,39 +1139,24 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
         probs_up = np.stack([cv2.resize(probs_s[c], (w0, h0), interpolation=cv2.INTER_LINEAR) for c in range(probs_s.shape[0])])
         pred = _snap_probs_to_rgb_edges(probs_up, rgb_full)
     else:
-        # Overlapping 448x448 tiled FP16 inference + 3-way Flip TTA + Guided Filter RGB edge snap
-        tile_sz = 448
-        stride = 384
-        acc = torch.zeros((NUM_CLASSES - 1, h0, w0), dtype=torch.float32, device="cuda")
-        cnt = torch.zeros((1, h0, w0), dtype=torch.float32, device="cuda")
-        ys = _tile_starts(h0, min(tile_sz, h0), stride)
-        xs = _tile_starts(w0, min(tile_sz, w0), stride)
+        # Multi-Scale TTA (0.85x context + 1.0x 3-way flip + 1.25x fine detail) + 3-channel RGB Color Guided Filter
+        scales = [(0.85, 0.25, False), (1.0, 0.45, True), (1.25, 0.30, False)]
+        fused = torch.zeros((NUM_CLASSES - 1, h0, w0), dtype=torch.float32, device="cuda")
         with torch.no_grad():
-            for y0 in ys:
-                y1 = min(h0, y0 + tile_sz)
-                th = y1 - y0
-                nh = int(np.ceil(th / 32) * 32)
-                for x0 in xs:
-                    x1 = min(w0, x0 + tile_sz)
-                    tw = x1 - x0
-                    nw = int(np.ceil(tw / 32) * 32)
-                    crop = rgb_full[y0:y1, x0:x1]
-                    crop_in = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nh != th or nw != tw) else crop
-                    xt = (torch.from_numpy(crop_in).to("cuda", non_blocking=True).permute(2, 0, 1).unsqueeze(0).to(dtype) / 255.0 - mean_t) / std_t
-                    # Batch original + horizontal flip + vertical flip in one GPU pass (TTA)
-                    xb_tta = torch.cat([xt, torch.flip(xt, dims=[3]), torch.flip(xt, dims=[2])], dim=0)
-                    out_tta = model(xb_tta)[:, 1:].float()
-                    out_lg = (
-                        out_tta[0:1]
-                        + torch.flip(out_tta[1:2], dims=[3])
-                        + torch.flip(out_tta[2:3], dims=[2])
-                    ) / 3.0
-                    if nh != th or nw != tw:
-                        out_lg = F.interpolate(out_lg, size=(th, tw), mode="bilinear", align_corners=False)
-                    acc[:, y0:y1, x0:x1] += out_lg[0]
-                    cnt[:, y0:y1, x0:x1] += 1.0
-        probs_np = F.softmax(acc / cnt.clamp_min(1.0), dim=0).cpu().numpy()
-        del acc, cnt
+            for sc, weight, three_way in scales:
+                if abs(sc - 1.0) < 1e-3:
+                    rgb_sc = rgb_full
+                else:
+                    nw = max(64, int(round(w0 * sc)))
+                    nh = max(64, int(round(h0 * sc)))
+                    rgb_sc = cv2.resize(rgb_full, (nw, nh), interpolation=cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR)
+                lg_sc = _tiled_cuda_scale_logits(model, rgb_sc, mean_t, std_t, dtype, three_way=three_way)
+                if lg_sc.shape[-2:] != (h0, w0):
+                    lg_sc = F.interpolate(lg_sc.unsqueeze(0), size=(h0, w0), mode="bilinear", align_corners=False)[0]
+                fused += weight * lg_sc
+                del lg_sc
+        probs_np = F.softmax(fused, dim=0).cpu().numpy()
+        del fused
         torch.cuda.synchronize()
         pred = _snap_probs_to_rgb_edges(probs_np, rgb_full)
     ms = (time.perf_counter() - t0) * 1000.0

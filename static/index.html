@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>QNS Sugarcane Smart Labeler — SAM + SegFormer-B2 Studio</title>
+  <title>QNS Sugarcane Smart Labeler — SAM + SegFormer-B4 Studio</title>
   <style>
     :root {
       --bg: #0f141b;
@@ -197,7 +197,7 @@
       <button class="btn btn-outline" id="btn-undo">Hoàn tác <span class="kbd">^Z</span></button>
       <button class="btn btn-outline" id="btn-toggle-mask">Ẩn/Hiện <span class="kbd">H</span></button>
       <button class="btn btn-outline" id="btn-reset-zoom">Khớp <span class="kbd">R</span></button>
-      <button class="btn btn-outline" id="btn-predict-ai" title="Chạy thử mô hình SegFormer-B2 vừa huấn luyện lên ảnh đang mở">Thử AI B2</button>
+      <button class="btn btn-outline" id="btn-predict-ai" title="Chạy thử mô hình SegFormer-B4 (Multi-Scale TTA + RGB Guided Filter) lên ảnh đang mở">Thử AI B4</button>
     </div>
   </header>
 
@@ -286,7 +286,7 @@
         <div class="prog-bar" style="height:6px"><div id="train-prog" class="prog-fill" style="width:0%;background:var(--primary)"></div></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:2px">
           <button class="btn btn-outline" style="justify-content:center" id="btn-export">Xuất COCO/YOLO</button>
-          <button class="btn btn-primary" style="justify-content:center" id="btn-train">Huấn luyện B2</button>
+          <button class="btn btn-primary" style="justify-content:center" id="btn-train">Huấn luyện B4</button>
         </div>
       </div>
     </aside>
@@ -813,7 +813,7 @@
       } else {
         verEl.textContent = 'Chưa có model chung';
         sizeEl.textContent = '—';
-        metaEl.textContent = 'Vẽ nhãn rồi bấm Huấn luyện B2';
+        metaEl.textContent = 'Vẽ nhãn rồi bấm Huấn luyện B4';
         chk.disabled = true;
       }
       rbBtn.style.display = m.can_rollback ? 'inline-flex' : 'none';
@@ -996,7 +996,7 @@
       const cont = document.getElementById('chk-continue').checked;
       const res = await fetch('/api/train', {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ steps: 200, continue_from_existing: cont, trained_by: getUserName() }),
+        body: JSON.stringify({ steps: 360, continue_from_existing: cont, trained_by: getUserName() }),
       });
       const d = await res.json();
       showToast(d.message);
@@ -1021,7 +1021,7 @@
       if (!curImg) return;
       const btn = document.getElementById('btn-predict-ai');
       btn.disabled = true;
-      showToast('Đang chạy model SegFormer-B2 chung trên GPU...');
+      showToast('Đang chạy SegFormer-B4 (Multi-Scale TTA + Color Guided Filter) trên GPU...');
       try {
         const res = await fetch('/api/predict_model', {
           method: 'POST', headers: {'Content-Type':'application/json'},
