@@ -24,7 +24,7 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from transformers import SamModel, SamProcessor, SegformerConfig, SegformerModel
+from transformers import SamModel, SamProcessor, SegformerConfig, SegformerModel, Dinov2Model
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -35,6 +35,7 @@ EXPORT_DIR = ROOT / "exports"
 VERSIONS_DIR = EXPORT_DIR / "model_versions"
 STATIC_DIR = ROOT / "static"
 ACTIVE_CKPT = EXPORT_DIR / "sugarcane_handlabeled_b4.pt"
+DINO_CKPT = EXPORT_DIR / "sugarcane_handlabeled_dinov2_head.pt"
 HISTORY_FILE = EXPORT_DIR / "model_history.json"
 
 for d in [IMG_DIR, MASK_DIR, INST_DIR, EXPORT_DIR, VERSIONS_DIR, STATIC_DIR]:
@@ -88,6 +89,8 @@ def get_model_summary():
     backups = sorted(VERSIONS_DIR.glob("v*.pt"))
     return {
         "has_model": has_ckpt,
+        "has_dino": DINO_CKPT.exists(),
+        "engine": "B4 + DINOv2" if DINO_CKPT.exists() else "SegFormer-B4",
         "version": latest["version"] if latest else 0,
         "latest": latest,
         "history_count": len(hist),
@@ -102,6 +105,10 @@ emb_cache = {}
 b2_model = None
 b2_mtime = 0.0
 b2_device = None
+dino_backbone = None
+dino_head = None
+dino_mtime = 0.0
+dino_device = None
 
 def _build_b4_config():
     return SegformerConfig(
@@ -150,10 +157,22 @@ def unload_b2_model():
         if device == "cuda":
             torch.cuda.empty_cache()
 
+def unload_dino_model():
+    global dino_backbone, dino_head, dino_mtime, dino_device
+    if dino_head is not None or dino_backbone is not None:
+        dino_head = None
+        dino_backbone = None
+        dino_mtime = 0.0
+        dino_device = None
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
+
 def load_sam():
     global sam_proc, sam_model
     if sam_model is None:
         unload_b2_model()
+        unload_dino_model()
         print("[SAM] Loading facebook/sam-vit-base on", device)
         sam_proc = SamProcessor.from_pretrained("facebook/sam-vit-base")
         sam_model = SamModel.from_pretrained(
@@ -278,6 +297,94 @@ class SugarcaneSegFormerB4(nn.Module):
             F.interpolate(f_half, size=(H, W), mode="bilinear", align_corners=False),
             s_full,
         ], dim=1))
+
+# ==================== DINOV2-BASE MULTI-LAYER DPT + FULL-RES EDGE SKIP HEAD ====================
+class SugarcaneDINOv2Head(nn.Module):
+    """Lightweight trainable multi-layer DPT + StripPooling + Full-Res RGB Edge Skip decoder
+    paired with frozen facebook/dinov2-base (ViT-B/14, 86M params, 3D geometry-aware features)."""
+    def __init__(self, in_dim=768, embed_dim=160, num_classes=NUM_CLASSES):
+        super().__init__()
+        self.projs = nn.ModuleList([
+            nn.Sequential(nn.Conv2d(in_dim, embed_dim, 1, bias=False), nn.BatchNorm2d(embed_dim), nn.ReLU(inplace=True))
+            for _ in range(4)
+        ])
+        self.fuse_in = nn.Sequential(
+            nn.Conv2d(embed_dim * 4, 256, 3, padding=1, bias=False),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+        )
+        self.conv_h = nn.Conv2d(256, 256, kernel_size=(1, 3), padding=(0, 1), bias=False)
+        self.conv_v = nn.Conv2d(256, 256, kernel_size=(3, 1), padding=(1, 0), bias=False)
+        self.sem_head = nn.Sequential(
+            nn.Conv2d(512, 160, 3, padding=1, bias=False),
+            nn.BatchNorm2d(160),
+            nn.ReLU(inplace=True),
+            nn.Dropout2d(0.1),
+        )
+        self.stem_full = nn.Sequential(
+            nn.Conv2d(3, 24, 3, padding=1, bias=False),
+            nn.BatchNorm2d(24),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(24, 24, 3, padding=1, bias=False),
+            nn.BatchNorm2d(24),
+            nn.ReLU(inplace=True),
+        )
+        self.stem_half = nn.Sequential(
+            nn.Conv2d(24, 32, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 32, 3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+        )
+        self.refine_q4 = nn.Sequential(
+            nn.Conv2d(160, 96, 3, padding=1, bias=False),
+            nn.BatchNorm2d(96),
+            nn.ReLU(inplace=True),
+        )
+        self.refine_half = nn.Sequential(
+            nn.Conv2d(96 + 32, 64, 3, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+        )
+        self.refine_full = nn.Sequential(
+            nn.Conv2d(64 + 24, 48, 3, padding=1, bias=False),
+            nn.BatchNorm2d(48),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(48, num_classes, 1),
+        )
+
+    def forward(self, feats_4, pixel_values):
+        H, W = pixel_values.shape[-2:]
+        x = self.fuse_in(torch.cat([p(f) for p, f in zip(self.projs, feats_4)], dim=1))
+        h, w = x.shape[-2:]
+        ph = F.interpolate(self.conv_h(F.adaptive_avg_pool2d(x, (h, 1))), size=(h, w), mode="bilinear", align_corners=False)
+        pv = F.interpolate(self.conv_v(F.adaptive_avg_pool2d(x, (1, w))), size=(h, w), mode="bilinear", align_corners=False)
+        f_sem = self.sem_head(torch.cat([x, torch.sigmoid(ph + pv) * x], dim=1))
+        f_q4 = self.refine_q4(F.interpolate(f_sem, size=(max(1, H // 4), max(1, W // 4)), mode="bilinear", align_corners=False))
+        s_full = self.stem_full(pixel_values)
+        s_half = self.stem_half(s_full)
+        f_half = self.refine_half(torch.cat([
+            F.interpolate(f_q4, size=s_half.shape[-2:], mode="bilinear", align_corners=False),
+            s_half,
+        ], dim=1))
+        return self.refine_full(torch.cat([
+            F.interpolate(f_half, size=(H, W), mode="bilinear", align_corners=False),
+            s_full,
+        ], dim=1))
+
+def _extract_dinov2_4layers(backbone, pixel_values):
+    """Extract 4 multi-depth feature maps (layers 3, 6, 9, 12) from frozen DINOv2-Base."""
+    B, _, H, W = pixel_values.shape
+    gh, gw = H // 14, W // 14
+    out = backbone(pixel_values=pixel_values, output_hidden_states=True)
+    hs = out.hidden_states
+    feats = []
+    for idx in (3, 6, 9, 12):
+        # Drop CLS token at position 0, reshape spatial tokens to (B, 768, gh, gw)
+        t = hs[idx][:, 1:, :].transpose(1, 2).reshape(B, 768, gh, gw)
+        feats.append(t)
+    return feats
 
 # ==================== FASTAPI APP ====================
 app = FastAPI(title="QNS Sugarcane Smart Labeler — Team Shared Server")
@@ -664,7 +771,7 @@ def export_dataset():
     }
 
 class TrainReq(BaseModel):
-    steps: int = 360
+    steps: int = 300
     continue_from_existing: bool = True
     trained_by: str = "Thành viên"
 
@@ -792,14 +899,67 @@ def _make_dense_copypaste_crop(crop_sz: int, cutouts: dict, bg_patches: list):
 
     return canvas, mask
 
+def _sample_train_crop(crop_sz: int, pairs, dense_pairs, cutouts, bg_patches, use_copypaste: bool, cp_prob: float):
+    r_pick = random.random()
+    if use_copypaste and r_pick < cp_prob:
+        ic, mc = _make_dense_copypaste_crop(crop_sz, cutouts, bg_patches)
+    else:
+        im, mk = random.choice(dense_pairs) if (dense_pairs and random.random() < 0.70) else random.choice(pairs)
+        sc = random.uniform(0.55, 1.30)
+        h0, w0 = im.shape[:2]
+        nh = max(crop_sz + 4, int(round(h0 * sc)))
+        nw = max(crop_sz + 4, int(round(w0 * sc)))
+        im_s = cv2.resize(im, (nw, nh), interpolation=cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR)
+        mk_s = cv2.resize(mk, (nw, nh), interpolation=cv2.INTER_NEAREST)
+        y0 = random.randint(0, nh - crop_sz)
+        x0 = random.randint(0, nw - crop_sz)
+        ic = im_s[y0:y0+crop_sz, x0:x0+crop_sz]
+        mc = mk_s[y0:y0+crop_sz, x0:x0+crop_sz]
+        k_rot = random.randint(0, 3)
+        if k_rot > 0:
+            ic = np.rot90(ic, k_rot)
+            mc = np.rot90(mc, k_rot)
+        if random.random() < 0.5: ic, mc = cv2.flip(ic, 1), cv2.flip(mc, 1)
+        if random.random() < 0.3: ic, mc = cv2.flip(ic, 0), cv2.flip(mc, 0)
+    rgb_c = cv2.cvtColor(ic, cv2.COLOR_BGR2RGB).astype(np.float32)
+    if random.random() < 0.15:
+        rgb_c = cv2.GaussianBlur(rgb_c, (3, 3), 0)
+    if random.random() < 0.6:
+        rgb_c *= random.uniform(0.84, 1.16)
+        rgb_c += random.uniform(-14.0, 14.0)
+        np.clip(rgb_c, 0.0, 255.0, out=rgb_c)
+    rgb_c *= (1.0 / 255.0)
+    return rgb_c.transpose(2, 0, 1), mc
+
+def _compute_boundary_focal_dice_loss(logits, yb, cls_w):
+    yb_f = yb.unsqueeze(1).float()
+    b_max = F.max_pool2d(yb_f, kernel_size=5, stride=1, padding=2)
+    b_min = -F.max_pool2d(-yb_f, kernel_size=5, stride=1, padding=2)
+    valid_f = (yb > 0).float()
+    is_edge = ((b_max != b_min).squeeze(1).float()) * valid_f
+    edge_w = (1.0 + 2.5 * is_edge) * valid_f
+    ce_raw = F.cross_entropy(logits, yb, weight=cls_w, ignore_index=0, reduction="none")
+    pt = torch.exp(-ce_raw)
+    focal = (((1.0 - pt) ** 1.5) * ce_raw * edge_w).sum() / edge_w.sum().clamp_min(1.0)
+    probs = F.softmax(logits, dim=1)
+    oh = F.one_hot(yb.clamp(0, NUM_CLASSES - 1), num_classes=NUM_CLASSES).permute(0, 3, 1, 2).float()
+    vm = valid_f.unsqueeze(1)
+    inter = (probs[:, 1:] * oh[:, 1:] * vm).sum(dim=(0, 2, 3))
+    denom = (probs[:, 1:] * vm).sum(dim=(0, 2, 3)) + (oh[:, 1:] * vm).sum(dim=(0, 2, 3)) + 1e-5
+    dice = 1.0 - (2.0 * inter / denom).mean()
+    return focal + 0.8 * dice
+
 def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: str):
     global train_state
     t_start = time.perf_counter()
+    dino_steps = 180
+    grand_total = total_steps + dino_steps
     model = opt = sched = scaler = pairs = cutouts = bg_patches = None
+    d_backbone = d_head = d_opt = d_sched = d_scaler = None
     with gpu_lock:
         try:
             train_state.update({
-                "running": True, "step": 0, "total_steps": total_steps,
+                "running": True, "step": 0, "total_steps": grand_total,
                 "loss": None, "trained_by": trained_by,
                 "mode": "continue" if (continue_from_existing and ACTIVE_CKPT.exists()) else "scratch",
                 "status": "Đang gom toàn bộ nhãn & trích mẫu Copy-Paste...", "error": None,
@@ -822,29 +982,34 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             n_fg_classes = sum(1 for cid in (1, 2) if cutouts[cid])
             n_cutouts = sum(len(v) for v in cutouts.values())
             use_copypaste = (n_fg_classes >= 2 and n_cutouts >= 4)
-            print(f"[Train] Pairs={len(pairs)}, cutouts={n_cutouts} across {n_fg_classes} fg classes, copy_paste={use_copypaste}", flush=True)
+            dense_pairs = [(im, mk) for (im, mk) in pairs if float((mk == 3).mean()) < 0.40]
+            cp_prob = 0.45 if dense_pairs else 0.65
+            print(f"[Train Ensemble] Pairs={len(pairs)}, dense={len(dense_pairs)}, cutouts={n_cutouts}", flush=True)
 
             train_state["labeled_images_used"] = len(pairs)
             unload_sam_for_training()
             unload_b2_model()
+            unload_dino_model()
             gc.collect()
             if device == "cuda":
                 torch.cuda.empty_cache()
 
             mean_t = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
             std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
+            cls_w = torch.tensor([0.0, 1.38, 1.22, 0.90], device=device)
 
+            # ==================== PHASE 1: SEGFORMER-B4 ====================
             resuming = bool(continue_from_existing and ACTIVE_CKPT.exists())
             model = SugarcaneSegFormerB4(num_classes=NUM_CLASSES, pretrained=(not resuming))
             if resuming:
-                train_state["status"] = f"Đang nạp SegFormer-B4 hiện tại để train tiếp trên {len(pairs)} ảnh..."
+                train_state["status"] = f"[1/2] Nạp SegFormer-B4 train tiếp ({len(pairs)} ảnh)..."
                 sd = torch.load(str(ACTIVE_CKPT), map_location="cpu", weights_only=True)
                 model.load_state_dict(sd)
                 del sd
                 gc.collect()
                 lr_enc, lr_dec = 4.5e-5, 2.5e-4
             else:
-                train_state["status"] = f"Đang train mới SegFormer-B4 trên {len(pairs)} ảnh..."
+                train_state["status"] = f"[1/2] Train mới SegFormer-B4 ({len(pairs)} ảnh)..."
                 lr_enc, lr_dec = 9e-5, 6e-4
             model = model.to(device)
 
@@ -861,10 +1026,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             ], weight_decay=1e-2)
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=8e-6)
             scaler = torch.amp.GradScaler("cuda") if device == "cuda" else None
-            # Slightly prioritize crisp stalk preservation vs leaf bleeding: 1=Cây mía, 2=Lá mía, 3=Vật khác / nền
-            cls_w = torch.tensor([0.0, 1.38, 1.22, 0.90], device=device)
 
-            # Low-memory micro-batch=2 x accum=2 (effective batch=4) + reusable buffers
             crop_sz = 384
             micro_bs = 2
             accum_steps = 2
@@ -872,73 +1034,18 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             yb_np = np.empty((micro_bs, crop_sz, crop_sz), dtype=np.int64)
 
             model.train()
-            dense_pairs = [(im, mk) for (im, mk) in pairs if float((mk == 3).mean()) < 0.40]
-            cp_prob = 0.45 if dense_pairs else 0.65
-            mode_lbl = "Train tiếp + Copy-Paste" if (resuming and use_copypaste) else ("Train tiếp" if resuming else "Train mới")
-            train_state["status"] = f"{mode_lbl} ({len(pairs)} ảnh · {len(dense_pairs)} đống mía · {n_cutouts} mẫu ghép)..."
+            train_state["status"] = f"[1/2] SegFormer-B4 ({len(pairs)} ảnh · {len(dense_pairs)} đống mía · {n_cutouts} mẫu)..."
             for step in range(1, total_steps + 1):
                 opt.zero_grad(set_to_none=True)
                 step_loss = 0.0
                 for _ac in range(accum_steps):
                     for bi in range(micro_bs):
-                        r_pick = random.random()
-                        if use_copypaste and r_pick < cp_prob:
-                            ic, mc = _make_dense_copypaste_crop(crop_sz, cutouts, bg_patches)
-                        else:
-                            # When real dense-pile labels exist, prioritize them (70% dense pile, 30% all pairs)
-                            im, mk = random.choice(dense_pairs) if (dense_pairs and random.random() < 0.70) else random.choice(pairs)
-                            # Multi-scale zoom (0.55x .. 1.30x) so model generalizes across camera distances
-                            sc = random.uniform(0.55, 1.30)
-                            h0, w0 = im.shape[:2]
-                            nh = max(crop_sz + 4, int(round(h0 * sc)))
-                            nw = max(crop_sz + 4, int(round(w0 * sc)))
-                            im_s = cv2.resize(im, (nw, nh), interpolation=cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR)
-                            mk_s = cv2.resize(mk, (nw, nh), interpolation=cv2.INTER_NEAREST)
-                            y0 = random.randint(0, nh - crop_sz)
-                            x0 = random.randint(0, nw - crop_sz)
-                            ic = im_s[y0:y0+crop_sz, x0:x0+crop_sz]
-                            mc = mk_s[y0:y0+crop_sz, x0:x0+crop_sz]
-                            # Random 90-degree rotations so horizontal/vertical specimens generalize to all angles
-                            k_rot = random.randint(0, 3)
-                            if k_rot > 0:
-                                ic = np.rot90(ic, k_rot)
-                                mc = np.rot90(mc, k_rot)
-                            if random.random() < 0.5: ic, mc = cv2.flip(ic, 1), cv2.flip(mc, 1)
-                            if random.random() < 0.3: ic, mc = cv2.flip(ic, 0), cv2.flip(mc, 0)
-
-                        rgb_c = cv2.cvtColor(ic, cv2.COLOR_BGR2RGB).astype(np.float32)
-                        if random.random() < 0.15:
-                            rgb_c = cv2.GaussianBlur(rgb_c, (3, 3), 0)
-                        if random.random() < 0.6:
-                            rgb_c *= random.uniform(0.84, 1.16)
-                            rgb_c += random.uniform(-14.0, 14.0)
-                            np.clip(rgb_c, 0.0, 255.0, out=rgb_c)
-                        rgb_c *= (1.0 / 255.0)
-                        xb_np[bi] = rgb_c.transpose(2, 0, 1)
-                        yb_np[bi] = mc
-
+                        xb_np[bi], yb_np[bi] = _sample_train_crop(crop_sz, pairs, dense_pairs, cutouts, bg_patches, use_copypaste, cp_prob)
                     xb = (torch.from_numpy(xb_np).to(device, non_blocking=True) - mean_t) / std_t
                     yb = torch.from_numpy(yb_np).to(device, non_blocking=True)
                     with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
                         logits = model(xb)
-                        # Boundary-Weighted Focal Loss (3.5x penalty along 5px class borders so leaves stop bleeding onto stalks)
-                        yb_f = yb.unsqueeze(1).float()
-                        b_max = F.max_pool2d(yb_f, kernel_size=5, stride=1, padding=2)
-                        b_min = -F.max_pool2d(-yb_f, kernel_size=5, stride=1, padding=2)
-                        valid_f = (yb > 0).float()
-                        is_edge = ((b_max != b_min).squeeze(1).float()) * valid_f
-                        edge_w = (1.0 + 2.5 * is_edge) * valid_f
-                        ce_raw = F.cross_entropy(logits, yb, weight=cls_w, ignore_index=0, reduction="none")
-                        pt = torch.exp(-ce_raw)
-                        focal = (((1.0 - pt) ** 1.5) * ce_raw * edge_w).sum() / edge_w.sum().clamp_min(1.0)
-                        probs = F.softmax(logits, dim=1)
-                        oh = F.one_hot(yb.clamp(0, NUM_CLASSES - 1), num_classes=NUM_CLASSES).permute(0, 3, 1, 2).float()
-                        vm = valid_f.unsqueeze(1)
-                        inter = (probs[:, 1:] * oh[:, 1:] * vm).sum(dim=(0, 2, 3))
-                        denom = (probs[:, 1:] * vm).sum(dim=(0, 2, 3)) + (oh[:, 1:] * vm).sum(dim=(0, 2, 3)) + 1e-5
-                        dice = 1.0 - (2.0 * inter / denom).mean()
-                        loss = (focal + 0.8 * dice) / accum_steps
-
+                        loss = _compute_boundary_focal_dice_loss(logits, yb, cls_w) / accum_steps
                     if scaler is not None:
                         scaler.scale(loss).backward()
                     else:
@@ -962,14 +1069,13 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                 train_state["loss"] = round(step_loss, 4)
                 train_state["elapsed_sec"] = round(time.perf_counter() - t_start, 1)
 
-            # Backup previous active model before atomically replacing with new version
+            # Save B4 checkpoint & free VRAM cleanly before Phase 2 (DINOv2-Base)
             hist = load_model_history()
             prev_ver = hist[-1]["version"] if hist else 0
             backup_name = None
             if ACTIVE_CKPT.exists():
                 backup_name = f"v{prev_ver:03d}_{int(time.time())}.pt"
                 shutil.copy2(str(ACTIVE_CKPT), str(VERSIONS_DIR / backup_name))
-                # Keep max 5 backups to save disk space
                 old_bks = sorted(VERSIONS_DIR.glob("v*.pt"))
                 for ob in old_bks[:-5]:
                     ob.unlink(missing_ok=True)
@@ -977,27 +1083,107 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             tmp_ckpt = EXPORT_DIR / "._tmp_model.pt"
             torch.save(model.state_dict(), str(tmp_ckpt))
             os.replace(str(tmp_ckpt), str(ACTIVE_CKPT))
+            b4_loss = train_state["loss"]
+            model = opt = sched = scaler = None
+            gc.collect()
+            if device == "cuda":
+                torch.cuda.empty_cache()
+
+            # ==================== PHASE 2: DINOV2-BASE HEAD (3D GEOMETRY) ====================
+            train_state["status"] = f"[2/2] Nạp DINOv2-Base (86M) train đầu giải mã..."
+            try:
+                d_backbone = Dinov2Model.from_pretrained("facebook/dinov2-base", local_files_only=True)
+            except Exception:
+                d_backbone = Dinov2Model.from_pretrained("facebook/dinov2-base")
+            d_backbone = (d_backbone.half() if device == "cuda" else d_backbone.float()).to(device)
+            d_backbone.eval()
+            for p in d_backbone.parameters():
+                p.requires_grad_(False)
+
+            d_head = SugarcaneDINOv2Head(in_dim=768, embed_dim=160, num_classes=NUM_CLASSES)
+            dino_resuming = bool(continue_from_existing and DINO_CKPT.exists())
+            if dino_resuming:
+                sd_d = torch.load(str(DINO_CKPT), map_location="cpu", weights_only=True)
+                d_head.load_state_dict(sd_d)
+                del sd_d
+                d_lr = 3.5e-4
+            else:
+                d_lr = 8e-4
+            d_head = d_head.to(device)
+            d_head.train()
+
+            d_opt = torch.optim.AdamW(d_head.parameters(), lr=d_lr, weight_decay=1e-2)
+            d_sched = torch.optim.lr_scheduler.CosineAnnealingLR(d_opt, T_max=dino_steps, eta_min=1e-5)
+            d_scaler = torch.amp.GradScaler("cuda") if device == "cuda" else None
+
+            # 392 = 28 * 14 (exact ViT-B/14 patch grid)
+            d_crop = 392
+            d_bs = 4
+            xb_d = np.empty((d_bs, 3, d_crop, d_crop), dtype=np.float32)
+            yb_d = np.empty((d_bs, d_crop, d_crop), dtype=np.int64)
+
+            train_state["status"] = f"[2/2] DINOv2-Base Head ({len(pairs)} ảnh · {n_cutouts} mẫu)..."
+            for dstep in range(1, dino_steps + 1):
+                for bi in range(d_bs):
+                    xb_d[bi], yb_d[bi] = _sample_train_crop(d_crop, pairs, dense_pairs, cutouts, bg_patches, use_copypaste, cp_prob)
+                xb = (torch.from_numpy(xb_d).to(device, non_blocking=True) - mean_t) / std_t
+                yb = torch.from_numpy(yb_d).to(device, non_blocking=True)
+
+                d_opt.zero_grad(set_to_none=True)
+                with torch.no_grad():
+                    xb_in = xb.half() if device == "cuda" else xb
+                    feats_4 = _extract_dinov2_4layers(d_backbone, xb_in)
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
+                    logits_d = d_head(feats_4, xb)
+                    loss_d = _compute_boundary_focal_dice_loss(logits_d, yb, cls_w)
+
+                if d_scaler is not None:
+                    d_scaler.scale(loss_d).backward()
+                    d_scaler.unscale_(d_opt)
+                    torch.nn.utils.clip_grad_norm_(d_head.parameters(), 1.0)
+                    old_s = d_scaler.get_scale()
+                    d_scaler.step(d_opt)
+                    d_scaler.update()
+                    if d_scaler.get_scale() >= old_s:
+                        d_sched.step()
+                else:
+                    loss_d.backward()
+                    torch.nn.utils.clip_grad_norm_(d_head.parameters(), 1.0)
+                    d_opt.step()
+                    d_sched.step()
+
+                train_state["step"] = total_steps + dstep
+                train_state["loss"] = round(float(loss_d.item()), 4)
+                train_state["elapsed_sec"] = round(time.perf_counter() - t_start, 1)
+
+            tmp_dino = EXPORT_DIR / "._tmp_dino_head.pt"
+            torch.save(d_head.state_dict(), str(tmp_dino))
+            os.replace(str(tmp_dino), str(DINO_CKPT))
+            dino_loss = train_state["loss"]
 
             new_ver = prev_ver + 1
             hist.append({
                 "version": new_ver,
                 "mode": "continue" if resuming else "scratch",
+                "engine": "B4 + DINOv2",
                 "trained_by": trained_by,
                 "timestamp": datetime.now().strftime("%d/%m %H:%M"),
                 "images_used": len(pairs),
-                "loss": train_state["loss"],
+                "loss": b4_loss,
+                "dino_loss": dino_loss,
                 "elapsed_sec": train_state["elapsed_sec"],
                 "backup_file": backup_name,
             })
             save_model_history(hist)
             train_state["checkpoint"] = str(ACTIVE_CKPT)
-            train_state["status"] = f"Đã cập nhật Model v{new_ver} ({len(pairs)} ảnh · loss={train_state['loss']} · {train_state['elapsed_sec']}s)"
+            train_state["status"] = f"Đã cập nhật Ensemble B4+DINOv2 v{new_ver} ({len(pairs)} ảnh · B4={b4_loss} · DINO={dino_loss} · {train_state['elapsed_sec']}s)"
         except Exception as e:
             traceback.print_exc()
             train_state["error"] = str(e)
             train_state["status"] = f"Lỗi: {e}"
         finally:
             model = opt = sched = scaler = pairs = cutouts = bg_patches = None
+            d_backbone = d_head = d_opt = d_sched = d_scaler = None
             gc.collect()
             if device == "cuda":
                 torch.cuda.empty_cache()
@@ -1126,6 +1312,90 @@ def _tiled_cuda_scale_logits(model, rgb_in: np.ndarray, mean_t, std_t, dtype, th
     del acc, cnt
     return out
 
+def _get_dino_models(target_dev: str):
+    global dino_backbone, dino_head, dino_mtime, dino_device
+    mt = DINO_CKPT.stat().st_mtime
+    if dino_head is None or dino_backbone is None or dino_mtime != mt or dino_device != target_dev:
+        unload_dino_model()
+        print(f"[DINOv2] Loading DINOv2-Base + head on {target_dev}...", flush=True)
+        try:
+            bb = Dinov2Model.from_pretrained("facebook/dinov2-base", local_files_only=True)
+        except Exception:
+            bb = Dinov2Model.from_pretrained("facebook/dinov2-base")
+        bb = (bb.half() if target_dev == "cuda" else bb.float()).to(target_dev)
+        bb.eval()
+        hd = SugarcaneDINOv2Head(in_dim=768, embed_dim=160, num_classes=NUM_CLASSES)
+        sd = torch.load(str(DINO_CKPT), map_location="cpu", weights_only=True)
+        hd.load_state_dict(sd)
+        del sd
+        hd = (hd.half() if target_dev == "cuda" else hd.float()).to(target_dev)
+        hd.eval()
+        dino_backbone = bb
+        dino_head = hd
+        dino_mtime = mt
+        dino_device = target_dev
+        print(f"[DINOv2] Ready on {target_dev}!", flush=True)
+    return dino_backbone, dino_head
+
+def _tiled_cuda_dino_probs(rgb_full: np.ndarray, mean_t, std_t, dtype):
+    bb, hd = _get_dino_models("cuda")
+    h0, w0 = rgb_full.shape[:2]
+    # 448 = 32 * 14 (exact ViT-B/14 grid), stride 392 for clean overlap
+    tile_sz = 448
+    stride = 392
+    acc = torch.zeros((NUM_CLASSES - 1, h0, w0), dtype=torch.float32, device="cuda")
+    cnt = torch.zeros((1, h0, w0), dtype=torch.float32, device="cuda")
+    ys = _tile_starts(h0, min(tile_sz, h0), stride)
+    xs = _tile_starts(w0, min(tile_sz, w0), stride)
+    with torch.no_grad():
+        for y0 in ys:
+            y1 = min(h0, y0 + tile_sz)
+            th = y1 - y0
+            nh = max(14, int(np.ceil(th / 14) * 14))
+            for x0 in xs:
+                x1 = min(w0, x0 + tile_sz)
+                tw = x1 - x0
+                nw = max(14, int(np.ceil(tw / 14) * 14))
+                crop = rgb_full[y0:y1, x0:x1]
+                crop_in = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nh != th or nw != tw) else crop
+                xt = (torch.from_numpy(crop_in).to("cuda", non_blocking=True).permute(2, 0, 1).unsqueeze(0).to(dtype) / 255.0 - mean_t) / std_t
+                xb_tta = torch.cat([xt, torch.flip(xt, dims=[3])], dim=0)
+                feats_4 = _extract_dinov2_4layers(bb, xb_tta)
+                out_tta = hd(feats_4, xb_tta)[:, 1:].float()
+                out_lg = (out_tta[0:1] + torch.flip(out_tta[1:2], dims=[3])) * 0.5
+                if nh != th or nw != tw:
+                    out_lg = F.interpolate(out_lg, size=(th, tw), mode="bilinear", align_corners=False)
+                acc[:, y0:y1, x0:x1] += out_lg[0]
+                cnt[:, y0:y1, x0:x1] += 1.0
+    probs_dino = F.softmax(acc / cnt.clamp_min(1.0), dim=0).cpu().numpy()
+    del acc, cnt
+    return probs_dino
+
+def _clean_tiny_speckles(pred: np.ndarray, min_stalk_px: int = 200, min_other_px: int = 80):
+    """Geometric speckle filter: removes tiny isolated stalk dots (<200px) lost in dry leaf mats
+    and tiny noise islands (<80px), replacing each with its immediate surrounding majority class."""
+    out = pred.copy()
+    h, w = out.shape
+    for cid, min_area in ((1, min_stalk_px), (2, min_other_px), (3, min_other_px)):
+        bin_m = (out == cid).astype(np.uint8)
+        n_lbl, lbl_map, stats, _ = cv2.connectedComponentsWithStats(bin_m)
+        for lid in range(1, n_lbl):
+            area = int(stats[lid, cv2.CC_STAT_AREA])
+            if area >= min_area:
+                continue
+            x = max(0, int(stats[lid, cv2.CC_STAT_LEFT]) - 2)
+            y = max(0, int(stats[lid, cv2.CC_STAT_TOP]) - 2)
+            x2 = min(w, int(stats[lid, cv2.CC_STAT_LEFT] + stats[lid, cv2.CC_STAT_WIDTH]) + 2)
+            y2 = min(h, int(stats[lid, cv2.CC_STAT_TOP] + stats[lid, cv2.CC_STAT_HEIGHT]) + 2)
+            patch_lbl = lbl_map[y:y2, x:x2]
+            patch_out = out[y:y2, x:x2]
+            nbrs = patch_out[(patch_lbl != lid) & (patch_out != cid)]
+            if nbrs.size > 0:
+                vals, cnts = np.unique(nbrs, return_counts=True)
+                fill_cid = int(vals[int(np.argmax(cnts))])
+                patch_out[patch_lbl == lid] = fill_cid
+    return out
+
 def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
     h0, w0 = rgb_full.shape[:2]
     model = _get_b2_model(target_dev)
@@ -1134,6 +1404,7 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
     std_t = torch.tensor([0.229, 0.224, 0.225], device=target_dev, dtype=dtype).view(1, 3, 1, 1)
 
     t0 = time.perf_counter()
+    used_ensemble = False
     if target_dev == "cpu":
         sc = min(1.0, 512.0 / max(h0, w0))
         nw = max(32, int(round(w0 * sc / 32) * 32))
@@ -1144,9 +1415,9 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
             logits = model(x)
             probs_s = F.softmax(logits[:, 1:], dim=1)[0].numpy()
         probs_up = np.stack([cv2.resize(probs_s[c], (w0, h0), interpolation=cv2.INTER_LINEAR) for c in range(probs_s.shape[0])])
-        pred = _snap_probs_to_rgb_edges(probs_up, rgb_full)
+        pred = _clean_tiny_speckles(_snap_probs_to_rgb_edges(probs_up, rgb_full))
     else:
-        # Multi-Scale TTA (0.85x context + 1.0x 3-way flip + 1.25x fine detail) + 3-channel RGB Color Guided Filter
+        # 1) SegFormer-B4 Multi-Scale TTA (0.85x context + 1.0x 3-way flip + 1.25x fine detail)
         scales = [(0.85, 0.25, False), (1.0, 0.45, True), (1.25, 0.30, False)]
         fused = torch.zeros((NUM_CLASSES - 1, h0, w0), dtype=torch.float32, device="cuda")
         with torch.no_grad():
@@ -1162,12 +1433,22 @@ def _run_b2_inference(rgb_full: np.ndarray, target_dev: str):
                     lg_sc = F.interpolate(lg_sc.unsqueeze(0), size=(h0, w0), mode="bilinear", align_corners=False)[0]
                 fused += weight * lg_sc
                 del lg_sc
-        probs_np = F.softmax(fused, dim=0).cpu().numpy()
+        probs_b4 = F.softmax(fused, dim=0).cpu().numpy()
         del fused
+
+        # 2) DINOv2-Base 3D Geometry Ensemble Fusion (when trained head is present)
+        if DINO_CKPT.exists():
+            probs_dino = _tiled_cuda_dino_probs(rgb_full, mean_t, std_t, dtype)
+            probs_ens = 0.62 * probs_b4 + 0.38 * probs_dino
+            used_ensemble = True
+        else:
+            probs_ens = probs_b4
+
         torch.cuda.synchronize()
-        pred = _snap_probs_to_rgb_edges(probs_np, rgb_full)
+        # 3) 3-channel RGB Color Guided Filter + Geometric Speckle Cleanup
+        pred = _clean_tiny_speckles(_snap_probs_to_rgb_edges(probs_ens, rgb_full))
     ms = (time.perf_counter() - t0) * 1000.0
-    return pred, ms
+    return pred, ms, used_ensemble
 
 def _tile_starts(total_len: int, tile_sz: int, stride: int):
     if total_len <= tile_sz:
@@ -1195,28 +1476,37 @@ def predict_with_trained_model(req: ModelPredictReq):
             raise HTTPException(409, "GPU đang huấn luyện model mới, vui lòng đợi vài giây.")
         unload_sam_for_training()
         used_dev = device
+        used_ens = False
         try:
-            pred, ms = _run_b2_inference(rgb_full, device)
+            pred, ms, used_ens = _run_b2_inference(rgb_full, device)
         except Exception as e_gpu:
-            print(f"[B2] Error on {device}: {e_gpu}", flush=True)
+            print(f"[B4/DINO] Error on {device}: {e_gpu}", flush=True)
             traceback.print_exc()
             unload_b2_model()
+            unload_dino_model()
             if device == "cuda":
-                print("[B2] Falling back to CPU due to low Windows commit memory / CUDA error...", flush=True)
+                print("[B4/DINO] Falling back to CPU...", flush=True)
                 try:
                     used_dev = "cpu"
-                    pred, ms = _run_b2_inference(rgb_full, "cpu")
+                    pred, ms, used_ens = _run_b2_inference(rgb_full, "cpu")
                 except Exception as e_cpu:
                     traceback.print_exc()
                     unload_b2_model()
-                    raise HTTPException(500, f"Lỗi chạy AI B2: {e_cpu}")
+                    raise HTTPException(500, f"Lỗi chạy AI Ensemble: {e_cpu}")
             else:
-                raise HTTPException(500, f"Lỗi chạy AI B2: {e_gpu}")
+                raise HTTPException(500, f"Lỗi chạy AI Ensemble: {e_gpu}")
 
     ok, buf = cv2.imencode(".png", pred)
     b64 = base64.b64encode(buf.tobytes()).decode("ascii")
     m_info = get_model_summary()
-    return {"ok": True, "mask_png_b64": b64, "ms": round(ms, 1), "model_version": m_info["version"], "device": used_dev}
+    return {
+        "ok": True,
+        "mask_png_b64": b64,
+        "ms": round(ms, 1),
+        "model_version": m_info["version"],
+        "engine": "Ensemble B4+DINOv2" if used_ens else "SegFormer-B4",
+        "device": used_dev,
+    }
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

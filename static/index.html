@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>QNS Sugarcane Smart Labeler — SAM + SegFormer-B4 Studio</title>
+  <title>QNS Sugarcane Smart Labeler — SAM + Ensemble B4/DINOv2 Studio</title>
   <style>
     :root {
       --bg: #0f141b;
@@ -197,7 +197,7 @@
       <button class="btn btn-outline" id="btn-undo">Hoàn tác <span class="kbd">^Z</span></button>
       <button class="btn btn-outline" id="btn-toggle-mask">Ẩn/Hiện <span class="kbd">H</span></button>
       <button class="btn btn-outline" id="btn-reset-zoom">Khớp <span class="kbd">R</span></button>
-      <button class="btn btn-outline" id="btn-predict-ai" title="Chạy thử mô hình SegFormer-B4 (Multi-Scale TTA + RGB Guided Filter) lên ảnh đang mở">Thử AI B4</button>
+      <button class="btn btn-outline" id="btn-predict-ai" title="Chạy Ensemble SegFormer-B4 + DINOv2-Base (Multi-Scale TTA + RGB Guided Filter + Lọc nhiễu)">Thử AI</button>
     </div>
   </header>
 
@@ -286,7 +286,7 @@
         <div class="prog-bar" style="height:6px"><div id="train-prog" class="prog-fill" style="width:0%;background:var(--primary)"></div></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:2px">
           <button class="btn btn-outline" style="justify-content:center" id="btn-export">Xuất COCO/YOLO</button>
-          <button class="btn btn-primary" style="justify-content:center" id="btn-train">Huấn luyện B4</button>
+          <button class="btn btn-primary" style="justify-content:center" id="btn-train">Huấn luyện AI</button>
         </div>
       </div>
     </aside>
@@ -801,7 +801,8 @@
       const chk = document.getElementById('chk-continue');
       if (m.has_model) {
         const lat = m.latest || {};
-        verEl.textContent = `Model chung v${m.version}`;
+        const eng = m.engine || 'SegFormer-B4';
+        verEl.textContent = `${eng} · v${m.version}`;
         sizeEl.textContent = `${m.size_mb} MB`;
         const parts = [];
         if (lat.images_used != null) parts.push(`${lat.images_used} ảnh`);
@@ -996,7 +997,7 @@
       const cont = document.getElementById('chk-continue').checked;
       const res = await fetch('/api/train', {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ steps: 360, continue_from_existing: cont, trained_by: getUserName() }),
+        body: JSON.stringify({ steps: 300, continue_from_existing: cont, trained_by: getUserName() }),
       });
       const d = await res.json();
       showToast(d.message);
@@ -1021,7 +1022,7 @@
       if (!curImg) return;
       const btn = document.getElementById('btn-predict-ai');
       btn.disabled = true;
-      showToast('Đang chạy SegFormer-B4 (Multi-Scale TTA + Color Guided Filter) trên GPU...');
+      showToast('Đang chạy Ensemble SegFormer-B4 + DINOv2 trên GPU...');
       try {
         const res = await fetch('/api/predict_model', {
           method: 'POST', headers: {'Content-Type':'application/json'},
@@ -1037,7 +1038,8 @@
         pushUndo();
         await loadMaskFromB64(d.mask_png_b64);
         rebuildMaskCanvas(); draw(); updateLocalStats();
-        showToast(`Đã nạp kết quả Model v${d.model_version} (${d.ms} ms) — có thể dùng Cọ/SAM sửa lại ngay!`);
+        const eng = d.engine || 'AI';
+        showToast(`Đã nạp ${eng} v${d.model_version} (${d.ms} ms) — có thể dùng Cọ/SAM sửa lại ngay!`);
       } catch (err) {
         showToast('Không kết nối được server AI B2');
       } finally {
