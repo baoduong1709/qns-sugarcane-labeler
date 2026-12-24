@@ -1,5 +1,5 @@
 import os
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:32")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.6,max_split_size_mb:128")
 import io
 import gc
 import json
@@ -177,17 +177,21 @@ def unload_sam_for_training():
             torch.cuda.empty_cache()
 
 @torch.no_grad()
-def get_sam_embedding(image_id: str, pil_img: Image.Image):
+def get_sam_embedding(image_id: str, img_path: Path):
     proc, model = load_sam()
     if image_id in emb_cache:
         return emb_cache[image_id]
-    if len(emb_cache) >= 4:
+    if len(emb_cache) >= 2:
         emb_cache.pop(next(iter(emb_cache)))
-    inputs = proc(images=pil_img, return_tensors="pt").to(device)
+    with Image.open(str(img_path)) as pil_raw:
+        pil_img = pil_raw.convert("RGB")
+    inputs = proc(images=pil_img, return_tensors="pt")
+    pv = inputs["pixel_values"].to(device)
     if device == "cuda":
-        inputs["pixel_values"] = inputs["pixel_values"].half()
-    emb = model.get_image_embeddings(inputs["pixel_values"])
+        pv = pv.half()
+    emb = model.get_image_embeddings(pv)
     val = (emb, inputs["original_sizes"].cpu(), inputs["reshaped_input_sizes"].cpu())
+    del pv, inputs, pil_img
     emb_cache[image_id] = val
     return val
 
@@ -260,28 +264,51 @@ def get_editors_by_image():
         online_users = sorted({info["user"] for info in active_editors.values()})
     return by_img, online_users
 
+_img_dim_cache = {}
+_mask_stat_cache = {}
+
+def _get_image_dims(p: Path):
+    mt = p.stat().st_mtime
+    key = str(p)
+    cached = _img_dim_cache.get(key)
+    if cached and cached[0] == mt:
+        return cached[1], cached[2]
+    with Image.open(key) as pil_im:
+        w, h = pil_im.size
+    _img_dim_cache[key] = (mt, w, h)
+    return w, h
+
 def mask_stats(image_id: str):
     mpath = MASK_DIR / f"{image_id}.png"
     ipath = INST_DIR / f"{image_id}.json"
+    m_mt = mpath.stat().st_mtime if mpath.exists() else 0.0
+    i_mt = ipath.stat().st_mtime if ipath.exists() else 0.0
+    cached = _mask_stat_cache.get(image_id)
+    if cached and cached[0] == (m_mt, i_mt):
+        return cached[1]
     n_inst = 0
-    if ipath.exists():
+    if i_mt > 0.0:
         try:
             n_inst = len(json.loads(ipath.read_text(encoding="utf-8")))
         except Exception:
             n_inst = 0
-    if not mpath.exists():
-        return {"labeled_pct": 0.0, "instances": n_inst, "classes": {}}
+    if m_mt == 0.0:
+        res = {"labeled_pct": 0.0, "instances": n_inst, "classes": {}}
+        _mask_stat_cache[image_id] = ((m_mt, i_mt), res)
+        return res
     m = cv2.imread(str(mpath), cv2.IMREAD_GRAYSCALE)
     if m is None:
         return {"labeled_pct": 0.0, "instances": n_inst, "classes": {}}
     tot = m.size
     labeled = int((m > 0).sum())
     cls_counts = {str(c): round(float((m == c).sum() / max(1, tot) * 100.0), 1) for c in range(1, 6)}
-    return {
+    res = {
         "labeled_pct": round(labeled / max(1, tot) * 100.0, 1),
         "instances": n_inst,
         "classes": cls_counts,
     }
+    _mask_stat_cache[image_id] = ((m_mt, i_mt), res)
+    return res
 
 @app.get("/")
 def root():
@@ -309,10 +336,10 @@ def get_images():
     by_img, online_users = get_editors_by_image()
     items = []
     for p in list_image_files():
-        im = cv2.imread(str(p))
-        if im is None:
+        try:
+            w, h = _get_image_dims(p)
+        except Exception:
             continue
-        h, w = im.shape[:2]
         st = mask_stats(p.stem)
         items.append({
             "id": p.stem,
@@ -375,8 +402,11 @@ class SamPredictReq(BaseModel):
     labels: List[int]
     scale_idx: int = 0
 
+_sam_call_count = 0
+
 @app.post("/api/sam/predict")
 def sam_predict(req: SamPredictReq):
+    global _sam_call_count
     safe_id = Path(req.image_id).name
     matches = [p for p in list_image_files() if p.stem == safe_id]
     if not matches:
@@ -384,27 +414,35 @@ def sam_predict(req: SamPredictReq):
     if not req.points:
         return {"polygons": [], "area_px": 0, "score": 0.0, "ms": 0.0}
 
-    pil_img = Image.open(str(matches[0])).convert("RGB")
     t0 = time.perf_counter()
     with gpu_lock:
         if train_state["running"]:
             raise HTTPException(409, "GPU đang huấn luyện model chung cho nhóm, vui lòng đợi vài giây.")
         proc, model = load_sam()
-        emb, orig_sz, reshaped_sz = get_sam_embedding(safe_id, pil_img)
-        pi = proc(images=pil_img, input_points=[[req.points]], input_labels=[[req.labels]], return_tensors="pt").to(device)
+        emb, orig_sz, reshaped_sz = get_sam_embedding(safe_id, matches[0])
+        # Scale points directly without re-decoding or resizing the full image (zero memory churn!)
+        sy = float(reshaped_sz[0, 0]) / float(orig_sz[0, 0])
+        sx = float(reshaped_sz[0, 1]) / float(orig_sz[0, 1])
+        pts_scaled = [[float(p[0]) * sx, float(p[1]) * sy] for p in req.points]
+        pts_t = torch.tensor([[pts_scaled]], dtype=torch.float16 if device == "cuda" else torch.float32, device=device)
+        lbl_t = torch.tensor([[[int(l) for l in req.labels]]], dtype=torch.int64, device=device)
         with torch.no_grad():
             out = model(
                 image_embeddings=emb,
-                input_points=pi["input_points"].half() if device == "cuda" else pi["input_points"],
-                input_labels=pi["input_labels"],
+                input_points=pts_t,
+                input_labels=lbl_t,
                 multimask_output=True,
             )
             masks_up = proc.image_processor.post_process_masks(
                 out.pred_masks.float().cpu(), orig_sz, reshaped_sz
             )[0][0]
-            scores = out.iou_scores.float().cpu()[0][0].numpy()
+            scores = out.iou_scores.float().cpu()[0][0].numpy().copy()
+        cand_masks = [(masks_up[i].numpy() > 0).astype(np.uint8) for i in range(3)]
+        del out, masks_up, pts_t, lbl_t
+        _sam_call_count += 1
+        if _sam_call_count % 25 == 0:
+            gc.collect()
 
-    cand_masks = [(masks_up[i].numpy() > 0).astype(np.uint8) for i in range(3)]
     order_by_area = np.argsort([int(m.sum()) for m in cand_masks])
     idx = int(np.argmax(scores)) if req.scale_idx < 0 else int(order_by_area[max(0, min(2, req.scale_idx))])
     mask = cand_masks[idx]
@@ -597,6 +635,7 @@ class TrainReq(BaseModel):
 def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: str):
     global train_state
     t_start = time.perf_counter()
+    model = opt = sched = scaler = pairs = None
     with gpu_lock:
         try:
             train_state.update({
@@ -613,6 +652,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                     m = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
                     if m is None or (m > 0).mean() < 0.05: continue
                     im = cv2.imread(str(p))
+                    if im is None: continue
                     pairs.append((im, m))
 
             if len(pairs) == 0:
@@ -621,19 +661,26 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             train_state["labeled_images_used"] = len(pairs)
             unload_sam_for_training()
             unload_b2_model()
+            gc.collect()
+            if device == "cuda":
+                torch.cuda.empty_cache()
 
             mean_t = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
             std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
 
             resuming = bool(continue_from_existing and ACTIVE_CKPT.exists())
-            model = SugarcaneSegFormerB2(num_classes=6, pretrained=(not resuming)).to(device)
+            model = SugarcaneSegFormerB2(num_classes=6, pretrained=(not resuming))
             if resuming:
                 train_state["status"] = f"Đang nạp model hiện tại để train tiếp trên {len(pairs)} ảnh..."
-                model.load_state_dict(torch.load(str(ACTIVE_CKPT), map_location=device, weights_only=True))
+                sd = torch.load(str(ACTIVE_CKPT), map_location="cpu", weights_only=True)
+                model.load_state_dict(sd)
+                del sd
+                gc.collect()
                 lr_enc, lr_dec = 6e-5, 3e-4
             else:
                 train_state["status"] = f"Đang train mới từ đầu trên {len(pairs)} ảnh..."
                 lr_enc, lr_dec = 1.2e-4, 7e-4
+            model = model.to(device)
 
             opt = torch.optim.AdamW([
                 {"params": model.encoder.parameters(), "lr": lr_enc},
@@ -643,55 +690,74 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             scaler = torch.amp.GradScaler("cuda") if device == "cuda" else None
             cls_w = torch.tensor([0.0, 1.8, 2.0, 1.0, 1.3, 1.0], device=device)
 
+            # Low-memory micro-batch=2 x accum=2 (effective batch=4) + reusable buffers
+            crop_sz = 384
+            micro_bs = 2
+            accum_steps = 2
+            xb_np = np.empty((micro_bs, 3, crop_sz, crop_sz), dtype=np.float32)
+            yb_np = np.empty((micro_bs, crop_sz, crop_sz), dtype=np.int64)
+
             model.train()
             mode_lbl = "Train tiếp (Fine-tune)" if resuming else "Train mới"
             train_state["status"] = f"{mode_lbl} trên {len(pairs)} ảnh..."
             for step in range(1, total_steps + 1):
-                imgs_b, masks_b = [], []
-                crop_sz = 448
-                for _ in range(4):
-                    im, mk = random.choice(pairs)
-                    h, w = im.shape[:2]
-                    if h < crop_sz or w < crop_sz:
-                        sc = max(crop_sz / h, crop_sz / w) * 1.05
-                        im = cv2.resize(im, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_LINEAR)
-                        mk = cv2.resize(mk, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_NEAREST)
-                        h, w = im.shape[:2]
-                    y0 = random.randint(0, h - crop_sz)
-                    x0 = random.randint(0, w - crop_sz)
-                    ic, mc = im[y0:y0+crop_sz, x0:x0+crop_sz], mk[y0:y0+crop_sz, x0:x0+crop_sz]
-                    if random.random() < 0.5: ic, mc = cv2.flip(ic, 1), cv2.flip(mc, 1)
-                    if random.random() < 0.3: ic, mc = cv2.flip(ic, 0), cv2.flip(mc, 0)
-                    if random.random() < 0.5:
-                        ic = np.clip(ic.astype(np.float32) * random.uniform(0.88, 1.12) + random.uniform(-12, 12), 0, 255).astype(np.uint8)
-                    imgs_b.append(cv2.cvtColor(ic, cv2.COLOR_BGR2RGB).astype(np.float32).transpose(2, 0, 1) / 255.0)
-                    masks_b.append(mc.astype(np.int64))
-
-                xb = (torch.from_numpy(np.stack(imgs_b)).to(device) - mean_t) / std_t
-                yb = torch.from_numpy(np.stack(masks_b)).to(device)
                 opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
-                    logits = model(xb)
-                    ce = F.cross_entropy(logits, yb, weight=cls_w, ignore_index=0)
-                    valid = (yb > 0)
-                    probs = F.softmax(logits, dim=1)
-                    oh = F.one_hot(yb.clamp(0, 5), num_classes=6).permute(0, 3, 1, 2).float()
-                    vm = valid.unsqueeze(1).float()
-                    inter = (probs[:, 1:] * oh[:, 1:] * vm).sum(dim=(0, 2, 3))
-                    denom = (probs[:, 1:] * vm).sum(dim=(0, 2, 3)) + (oh[:, 1:] * vm).sum(dim=(0, 2, 3)) + 1e-5
-                    dice = 1.0 - (2.0 * inter / denom).mean()
-                    loss = ce + 0.7 * dice
+                step_loss = 0.0
+                for _ac in range(accum_steps):
+                    for bi in range(micro_bs):
+                        im, mk = random.choice(pairs)
+                        h, w = im.shape[:2]
+                        if h < crop_sz or w < crop_sz:
+                            sc = max(crop_sz / h, crop_sz / w) * 1.05
+                            im = cv2.resize(im, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_LINEAR)
+                            mk = cv2.resize(mk, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_NEAREST)
+                            h, w = im.shape[:2]
+                        y0 = random.randint(0, h - crop_sz)
+                        x0 = random.randint(0, w - crop_sz)
+                        ic, mc = im[y0:y0+crop_sz, x0:x0+crop_sz], mk[y0:y0+crop_sz, x0:x0+crop_sz]
+                        if random.random() < 0.5: ic, mc = cv2.flip(ic, 1), cv2.flip(mc, 1)
+                        if random.random() < 0.3: ic, mc = cv2.flip(ic, 0), cv2.flip(mc, 0)
+                        rgb_c = cv2.cvtColor(ic, cv2.COLOR_BGR2RGB).astype(np.float32)
+                        if random.random() < 0.5:
+                            rgb_c *= random.uniform(0.88, 1.12)
+                            rgb_c += random.uniform(-12.0, 12.0)
+                            np.clip(rgb_c, 0.0, 255.0, out=rgb_c)
+                        rgb_c *= (1.0 / 255.0)
+                        xb_np[bi] = rgb_c.transpose(2, 0, 1)
+                        yb_np[bi] = mc
+
+                    xb = (torch.from_numpy(xb_np).to(device, non_blocking=True) - mean_t) / std_t
+                    yb = torch.from_numpy(yb_np).to(device, non_blocking=True)
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
+                        logits = model(xb)
+                        ce = F.cross_entropy(logits, yb, weight=cls_w, ignore_index=0)
+                        valid = (yb > 0)
+                        probs = F.softmax(logits, dim=1)
+                        oh = F.one_hot(yb.clamp(0, 5), num_classes=6).permute(0, 3, 1, 2).float()
+                        vm = valid.unsqueeze(1).float()
+                        inter = (probs[:, 1:] * oh[:, 1:] * vm).sum(dim=(0, 2, 3))
+                        denom = (probs[:, 1:] * vm).sum(dim=(0, 2, 3)) + (oh[:, 1:] * vm).sum(dim=(0, 2, 3)) + 1e-5
+                        dice = 1.0 - (2.0 * inter / denom).mean()
+                        loss = (ce + 0.7 * dice) / accum_steps
+
+                    if scaler is not None:
+                        scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
+                    step_loss += float(loss.item())
 
                 if scaler is not None:
-                    scaler.scale(loss).backward()
+                    old_scale = scaler.get_scale()
                     scaler.step(opt)
                     scaler.update()
+                    if scaler.get_scale() >= old_scale:
+                        sched.step()
                 else:
-                    loss.backward()
                     opt.step()
-                sched.step()
+                    sched.step()
+
                 train_state["step"] = step
-                train_state["loss"] = round(float(loss.item()), 4)
+                train_state["loss"] = round(step_loss, 4)
                 train_state["elapsed_sec"] = round(time.perf_counter() - t_start, 1)
 
             # Backup previous active model before atomically replacing with new version
@@ -709,9 +775,6 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             tmp_ckpt = EXPORT_DIR / "._tmp_model.pt"
             torch.save(model.state_dict(), str(tmp_ckpt))
             os.replace(str(tmp_ckpt), str(ACTIVE_CKPT))
-            del model
-            gc.collect()
-            if device == "cuda": torch.cuda.empty_cache()
 
             new_ver = prev_ver + 1
             hist.append({
@@ -728,9 +791,14 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             train_state["checkpoint"] = str(ACTIVE_CKPT)
             train_state["status"] = f"Đã cập nhật Model v{new_ver} ({len(pairs)} ảnh · loss={train_state['loss']} · {train_state['elapsed_sec']}s)"
         except Exception as e:
+            traceback.print_exc()
             train_state["error"] = str(e)
             train_state["status"] = f"Lỗi: {e}"
         finally:
+            model = opt = sched = scaler = pairs = None
+            gc.collect()
+            if device == "cuda":
+                torch.cuda.empty_cache()
             train_state["running"] = False
 
 @app.post("/api/train")
