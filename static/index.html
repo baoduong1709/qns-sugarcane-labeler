@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>QNS Labeler</title>
+  <script>try{var t=localStorage.getItem('qns_theme');if(t==='dark'||(!t&&matchMedia('(prefers-color-scheme: dark)').matches))document.documentElement.classList.add('dark')}catch(e){}</script>
   <style>
     /* Token lấy nguyên từ web PoC Camera AI (poc-mia-an-khe/app/src/index.css): khung xám xanh, tờ làm việc trắng, nút chính màu mực. */
     @font-face { font-family: "IBM Plex Sans"; font-weight: 400; font-display: swap; src: url("/static/fonts/ibm-plex-sans-vietnamese.woff2") format("woff2"); unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB; }
@@ -16,7 +17,15 @@
       color-scheme: light;
       --ground: #f2f4f0; --surface: #ffffff; --raised: #f5f7f4; --active: #e6eae4; --stage: #e6e9e4;
       --border: #e3e7e1; --rule: #eef1ec; --control: #cbd0c8; --text: #141814; --muted: #5b625a;
-      --md: #1b6c80; --q: #9a6408; --q-bg: #fbf3e2; --q-ink: #6b4504; --bad: #b3372b; --brand: #2f5d46;
+      --md: #1b6c80; --q: #9a6408; --q-bg: #fbf3e2; --q-ink: #6b4504; --ok: #1e7b4f; --bad: #b3372b; --brand: #2f5d46;
+      --on-text: #ffffff; --off: #a0a79f; --shade: rgb(20 24 20 / .16);
+    }
+    .dark {
+      color-scheme: dark;
+      --ground: #101311; --surface: #171b18; --raised: #1d221e; --active: #262c27; --stage: #101311;
+      --border: #2c332d; --rule: #1f2420; --control: #39413a; --text: #e7ebe6; --muted: #a0a89f;
+      --md: #5db4c8; --q: #e2a842; --q-bg: #33280f; --q-ink: #f1d08c; --ok: #4fbf87; --bad: #ef8a7c; --brand: #7fb594;
+      --on-text: #141814; --off: #687068; --shade: rgb(0 0 0 / .5);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     [hidden] { display: none !important; }
@@ -24,18 +33,18 @@
     ::-webkit-scrollbar { width: 8px; height: 8px; }
     ::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 4px; background: transparent content-box; }
     :hover::-webkit-scrollbar-thumb { background-color: var(--control); }
-    ::-webkit-scrollbar-thumb:hover { background-color: #9aa198; }
+    ::-webkit-scrollbar-thumb:hover { background-color: var(--off); }
     @supports not selector(::-webkit-scrollbar) { * { scrollbar-width: thin; scrollbar-color: var(--control) transparent; } }
-    ::selection { background: var(--md); color: #fff; }
+    ::selection { background: var(--md); color: var(--on-text); }
     html, body { position: fixed; inset: 0; overscroll-behavior: none; }
     body {
       font: 400 12px/1.35 "IBM Plex Sans", system-ui, sans-serif; background: var(--surface); color: var(--text);
       overflow: hidden; display: flex; flex-direction: column;
       font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased;
     }
-    button, input { font: inherit; color: inherit; }
+    button, input, select { font: inherit; color: inherit; }
     button { cursor: pointer; border: 0; background: none; white-space: nowrap; transition: background-color .12s ease-out, color .12s ease-out; }
-    button:disabled { color: #a0a79f; cursor: default; }
+    button:disabled { color: var(--off); cursor: default; }
     :focus-visible { outline: 1.5px solid var(--md); outline-offset: -1px; }
     h2 { font-size: 12px; font-weight: 600; white-space: nowrap; }
     h2 span { font-weight: 400; color: var(--muted); margin-left: 2px; }
@@ -55,7 +64,7 @@
     .btn:hover:not(:disabled) { background: var(--raised); }
     .btn:active:not(:disabled) { background: var(--active); }
     .btn.line { box-shadow: inset 0 0 0 1px var(--border); }
-    .btn.key:not(:disabled) { background: var(--text); color: #fff; font-weight: 500; box-shadow: none; }
+    .btn.key:not(:disabled) { background: var(--text); color: var(--on-text); font-weight: 500; box-shadow: none; }
     .btn.key:hover:not(:disabled) { opacity: .88; }
     .btn:disabled kbd, .btn.key kbd { color: inherit; }
     .btn[aria-pressed="true"] { background: var(--active); font-weight: 500; }
@@ -70,15 +79,16 @@
     #save-state { white-space: nowrap; color: var(--muted); }
     #save-state[data-s="error"] { color: var(--bad); font-weight: 500; }
     #save-state[data-s="dirty"] { color: var(--q); font-weight: 500; }
-    #online-badge { color: var(--muted); white-space: nowrap; margin-right: 4px; }
-    #user-name { width: 96px; height: 24px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--border); background: var(--surface); }
+    #online-badge { color: var(--muted); white-space: nowrap; margin: 0 4px 0 2px; }
+    #user-name { width: 88px; height: 24px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--border); background: var(--surface); }
     #user-name::placeholder { color: var(--muted); }
-    .actions { display: flex; gap: 4px; }
+    #btn-approve { min-width: 74px; }
+    .actions { display: flex; align-items: center; gap: 4px; }
 
-    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 224px minmax(0, 1fr) 228px; }
-    .side { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 224px minmax(0, 1fr) 228px; background: var(--stage); }
+    .side { background: var(--surface); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
     .side.left { border-right: 1px solid var(--border); }
-    .side.right { border-left: 1px solid var(--border); overflow: hidden auto; }
+    .side.right { align-self: start; max-height: 100%; border: solid var(--border); border-width: 0 0 1px 1px; border-bottom-left-radius: 9px; overflow: hidden auto; }
     .side.right > section { padding: 0 12px 9px; flex: none; }
     .side.right > section + section { border-top: 1px solid var(--rule); }
     .pane-head { display: flex; align-items: center; gap: 2px; height: 32px; flex: none; }
@@ -99,12 +109,12 @@
     .stage-wrap.drop { box-shadow: inset 0 0 0 2px var(--md); }
     #stage-canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
     #editor-warn { position: absolute; top: 8px; left: 8px; right: 8px; width: fit-content; margin: 0 auto; padding: 4px 10px; border-radius: 6px; background: var(--q-bg); color: var(--q-ink); }
-    .dock { position: absolute; bottom: 8px; left: 50%; translate: -50% 0; display: flex; align-items: center; gap: 1px; max-width: calc(100% - 16px); padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); box-shadow: 0 1px 4px rgb(20 24 20 / .1); }
+    .dock { position: absolute; bottom: 8px; left: 50%; translate: -50% 0; display: flex; align-items: center; gap: 1px; max-width: calc(100% - 16px); padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); box-shadow: 0 1px 4px var(--shade); }
     .dock .btn { height: 26px; border-radius: 6px; color: var(--muted); }
     .dock .btn.icon { width: 26px; }
     .dock .btn:hover:not(:disabled) { color: var(--text); }
-    .dock .btn:disabled { color: #a0a79f; }
-    .dock .btn.active, .dock .btn.active:hover { background: var(--text); color: #fff; }
+    .dock .btn:disabled { color: var(--off); }
+    .dock .btn.active, .dock .btn.active:hover { background: var(--text); color: var(--on-text); }
     .sep { width: 1px; height: 16px; margin: 0 4px; background: var(--border); flex: none; }
     #zoom-readout { width: 34px; text-align: center; }
     @container (max-width: 700px) { .dock .fold { width: 26px; padding: 0; font-size: 0; gap: 0; } }
@@ -115,6 +125,7 @@
     .seg button { height: 20px; border-radius: 4px; color: var(--muted); }
     .seg button:hover { color: var(--text); }
     .seg button.active { background: var(--surface); color: var(--text); font-weight: 500; }
+    .dark .seg button.active { background: var(--control); }
     .two { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
     .opts .two { grid-template-columns: 1.4fr 1fr; }
     .two .btn { padding: 0 4px; }
@@ -126,49 +137,61 @@
     .cls-btn.active { background: var(--active); font-weight: 500; }
     .cls-btn kbd { width: 10px; text-align: right; font-weight: 400; }
     .swatch { width: 9px; height: 9px; border-radius: 2.5px; flex: none; background: var(--c); }
-    .side.right > .leaf { padding: 8px 12px 10px; display: grid; gap: 6px; }
     .ratio { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
-    .ratio strong { font-size: 16px; font-weight: 600; line-height: 1.1; }
-    #cov-badge { font-size: 11px; }
-    #share { display: flex; gap: 1px; height: 4px; border-radius: 2px; overflow: hidden; background: var(--active); }
-    .mass-box { padding-top: 7px; border-top: 1px dashed var(--border); display: grid; gap: 5px; }
-    .mass-head { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
-    .mass-head strong { font-size: 16px; font-weight: 600; line-height: 1.1; color: var(--q-ink); }
-    .mass-rows { display: grid; gap: 2px; font-size: 11px; }
-    .mass-row { display: flex; align-items: center; gap: 6px; }
-    .mass-row .val { font-weight: 600; color: var(--text); }
-    .mass-inputs { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-top: 2px; }
-    .mass-field { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); white-space: nowrap; }
-    .mass-field input { width: 44px; height: 22px; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--text); text-align: right; font-variant-numeric: tabular-nums; -moz-appearance: textfield; }
-    .mass-field input::-webkit-inner-spin-button, .mass-field input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
-    .mass-field input:focus { border-color: var(--md); outline: none; }
-    .side.right > .insts { flex: 1 0 150px; min-height: 0; display: flex; flex-direction: column; }
-    #inst-list { flex: 1 1 0; min-height: 60px; overflow-y: auto; margin-bottom: 7px; }
+    #share, #tk-bar { display: flex; gap: 1px; height: 4px; border-radius: 2px; overflow: hidden; background: var(--active); }
+    .grp { display: flex; align-items: center; height: 26px; margin-top: 4px; padding-left: 6px; }
+    .grp:first-child { margin-top: 0; }
+    .grp > button:first-child { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; height: 22px; text-align: left; border-radius: 4px; }
+    .grp b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+    .grp .btn { height: 22px; width: 22px; color: var(--muted); }
+    .st { font-size: 11px; color: var(--muted); flex: none; }
+    .st[data-s="approved"] { color: var(--ok); }
+    .st[data-s="review"] { color: var(--q); font-weight: 500; }
+    .img-meta svg { display: block; width: 12px; height: 12px; color: var(--ok); stroke-width: 2.4; }
+
+    .ticket .pane-head { gap: 6px; }
+    .ticket h2 { overflow: hidden; text-overflow: ellipsis; }
+    .tk-main { display: flex; align-items: baseline; gap: 6px; margin-bottom: 5px; }
+    .tk-main strong { font-size: 18px; font-weight: 600; line-height: 1.1; }
+    .kv { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; margin: 7px 0; }
+    .kv dd { font-weight: 500; text-align: right; }
+    .field { width: 100%; height: 24px; padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); }
+    dialog { width: min(316px, calc(100vw - 24px)); margin: auto; padding: 14px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--text); box-shadow: 0 6px 24px var(--shade); }
+    dialog::backdrop { background: rgb(0 0 0 / .4); }
+    dialog form { display: grid; grid-template-columns: 1fr 1fr; gap: 9px 8px; margin-top: 10px; }
+    dialog label { display: grid; gap: 3px; align-content: end; }
+    dialog .full { grid-column: 1 / -1; }
+    dialog .row { margin-top: 3px; }
+    #tk-err { color: var(--bad); }
+    .side.right > .insts { flex: 0 1 auto; min-height: 104px; display: flex; flex-direction: column; }
+    #inst-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; margin-bottom: 7px; }
     #inst-list > p { padding: 0 6px; }
     .inst-row { display: flex; gap: 5px; padding: 0 0 3px 6px; }
     .inst-row .swatch { margin-top: 7px; }
-    .inst-row div { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(20px, 1fr)); }
+    .inst-row div { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(25px, 1fr)); }
     .inst-row button { height: 22px; border-radius: 4px; color: var(--muted); }
     .inst-row button:hover { background: var(--active); color: var(--text); }
-    .inst-row button[aria-pressed="true"] { background: var(--text); color: #fff; }
+    .inst-row button[aria-pressed="true"] { background: var(--text); color: var(--on-text); }
 
-    .model { display: grid; gap: 4px; }
-    .model .pane-head { margin-bottom: -7px; gap: 6px; }
+    #model-pop, #export-pop { inset: auto; margin: 0; }
+    #model-pop { width: 250px; }
+    #export-pop { padding: 4px; }
+    #export-pop:popover-open { gap: 0; }
+    #export-pop .btn { justify-content: flex-start; }
+    .model .pane-head { height: 20px; gap: 6px; }
     .model .pane-head h2 { overflow: hidden; text-overflow: ellipsis; }
     #model-size-label { flex: none; }
     #model-size-label, #model-meta-label, #train-box { font-size: 11px; }
     #model-meta-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #btn-rollback { margin-right: -8px; }
-    .side.right > .model { padding-bottom: 6px; }
     .prog-bar { height: 3px; border-radius: 2px; background: var(--active); overflow: hidden; }
     #train-prog { height: 100%; width: 0; background: var(--brand); }
 
-    [popover] { padding: 12px 14px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--text); box-shadow: 0 6px 24px rgb(20 24 20 / .16); }
+    [popover] { padding: 12px 14px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--text); box-shadow: 0 6px 24px var(--shade); }
     [popover]:popover-open { display: grid; gap: 8px; }
     #help-pop { inset: auto 0 56px; width: min(290px, calc(100vw - 16px)); margin: 0 auto; }
     #help-pop dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; }
     #help-pop kbd { font-size: 12px; font-weight: 500; color: var(--text); }
-    #toast { position: fixed; top: 48px; left: 50%; translate: -50% 0; max-width: calc(100vw - 24px); padding: 6px 12px; border-radius: 6px; background: var(--text); color: #fff; opacity: 0; pointer-events: none; transition: opacity .16s ease-out; z-index: 9; }
+    #toast { position: fixed; top: 48px; left: 50%; translate: -50% 0; max-width: calc(100vw - 24px); padding: 6px 12px; border-radius: 6px; background: var(--text); color: var(--on-text); opacity: 0; pointer-events: none; transition: opacity .16s ease-out; z-index: 9; }
     #toast.show { opacity: 1; }
 
     @media (max-width: 1000px) { #online-badge { display: none; } .brand { width: auto; } .brand b { display: none; } .workspace { grid-template-columns: 172px minmax(0, 1fr) 204px; } }
@@ -178,7 +201,7 @@
       .side.left, .side.right { border: 0; }
       #image-list { display: flex; overflow: auto hidden; }
       .img-item { width: 184px; }
-      .side.right { border-top: 1px solid var(--border); }
+      .side.right { align-self: stretch; border-top: 1px solid var(--border); border-radius: 0; }
       .opts { height: auto; }
       .side.right > .insts { flex: none; }
     }
@@ -192,22 +215,26 @@
     <span id="save-state" role="status"></span>
     <button class="btn key" id="btn-save" hidden>Lưu</button>
     <span class="grow"></span>
-    <span class="grow"></span>
-    <span id="online-badge"></span>
-    <input id="user-name" type="text" maxlength="28" placeholder="Tên của bạn" aria-label="Tên của bạn, đồng đội sẽ thấy" />
     <div class="actions">
+      <button class="btn" id="btn-model" popovertarget="model-pop">Model</button>
+      <button class="btn" popovertarget="export-pop">Xuất</button>
+      <span class="sep"></span>
       <button class="btn line" id="btn-predict-ai" title="Dùng model chung (SegFormer-B4 + DINOv2) tô nhãn cho ảnh đang mở">Thử AI</button>
-      <button class="btn line" id="btn-export" title="Xuất COCO/YOLO">Xuất dữ liệu</button>
-      <button class="btn key" id="btn-train" title="Huấn luyện SegFormer-B4 + DINOv2">Huấn luyện</button>
+      <button class="btn key" id="btn-approve" disabled>Duyệt ảnh</button>
+      <span class="sep"></span>
+      <span id="online-badge"></span>
+      <input id="user-name" type="text" maxlength="28" placeholder="Tên của bạn" aria-label="Tên của bạn, đồng đội sẽ thấy" />
+      <button class="btn icon" id="btn-theme" aria-label="Đổi nền sáng hoặc tối" title="Đổi nền sáng hoặc tối"><svg viewBox="0 0 24 24"><path d="M20 14.500A8.500 8.500 0 019.500 4a8.500 8.500 0 1010.500 10.500z"/></svg></button>
     </div>
   </header>
 
   <div class="workspace">
     <aside class="side left" aria-label="Danh sách ảnh">
       <div class="pane-head">
-        <h2 class="grow" id="img-count" title="Số ảnh đã có nhãn / tổng số">Ảnh</h2>
-        <button class="btn" id="btn-filter" aria-pressed="false" title="Chỉ hiện ảnh chưa có nhãn">Chưa nhãn</button>
-        <button class="btn icon" id="btn-upload" aria-label="Tải ảnh hoặc video lên" title="Tải ảnh hoặc video lên, hoặc kéo thả vào khung ảnh"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+        <h2 class="grow" id="img-count" title="Số ảnh đã duyệt / tổng số">Ảnh</h2>
+        <button class="btn icon" id="btn-filter" aria-pressed="false" aria-label="Chỉ hiện ảnh chưa duyệt" title="Chỉ hiện ảnh chưa duyệt"><svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></svg></button>
+        <button class="btn" id="btn-new-ticket" title="Thêm phiếu xe">+ Phiếu</button>
+        <button class="btn" id="btn-upload" title="Tải ảnh hoặc video lên, hoặc kéo thả vào khung ảnh">+ Ảnh</button>
         <input id="file-upload" type="file" multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.avi,.mkv,.mov" hidden />
       </div>
       <div id="image-list"></div>
@@ -235,7 +262,8 @@
       </div>
     </main>
 
-    <aside class="side right" aria-label="Công cụ, lớp nhãn và vùng đã khoanh">
+    <aside class="side right" aria-label="Phiếu xe, công cụ, lớp nhãn và vùng đã khoanh">
+      <section class="ticket" id="ticket-card" style="padding-bottom:9px"></section>
       <section class="opts">
         <div class="pane-head"><h2 class="grow" id="opt-title"></h2><span class="muted" id="sam-score"></span></div>
         <div class="seg" data-for="sam" role="group" aria-label="Cỡ vùng SAM cắt">
@@ -255,28 +283,8 @@
         <div class="pane-head"><h2 class="grow">Lớp nhãn</h2><button class="btn" id="btn-toggle-mask" title="Ẩn hoặc hiện nhãn (H)">Ẩn nhãn</button></div>
         <div id="class-list"></div>
         <label class="row" style="margin-top:3px">Độ đậm <input class="grow" id="mask-opacity" type="range" min="0" max="90" value="28" /></label>
-      </section>
-      <section class="leaf">
-        <p class="ratio" title="Lá mía ÷ (Cây mía + Lá mía), tính theo diện tích pixel đã tô nhãn"><span>Diện tích lá</span><span class="grow muted" id="cov-badge"></span><strong id="trash-ratio-val">—</strong></p>
+        <p class="ratio" style="margin:5px 0" title="Lá mía ÷ (Cây mía + Lá mía), tính theo điểm ảnh đã tô nhãn"><span class="grow">Lá trong ảnh này</span><b id="trash-ratio-val" style="font-weight:500">—</b></p>
         <div id="share" aria-hidden="true"></div>
-        <div class="mass-box" title="Quy đổi từ diện tích bề mặt sang tỷ lệ khối lượng: w = (k × A_lá) / (A_mía + k × A_lá)">
-          <p class="mass-head"><span>KL lá &amp; rác</span><span class="grow muted" style="font-size:11px">ước tính</span><strong id="mass-ratio-val">—</strong></p>
-          <div class="mass-rows">
-            <div class="mass-row"><span class="swatch" style="--c:#f5b301"></span><span class="grow muted">Lá &amp; rác</span><span class="val" id="mass-trash-val">—</span></div>
-            <div class="mass-row"><span class="swatch" style="--c:#1ea7e8"></span><span class="grow muted">Mía sạch</span><span class="val" id="mass-cane-val">—</span></div>
-          </div>
-          <div class="mass-inputs">
-            <label class="mass-field" title="Tổng khối lượng lô / xe mía để quy đổi ra tấn hoặc kg">
-              <span>Tổng</span>
-              <input id="truck-tons" type="number" min="0.1" max="500" step="0.5" value="20" aria-label="Tổng khối lượng (tấn)" />
-              <span>tấn</span>
-            </label>
-            <label class="mass-field" title="Hệ số quy đổi diện tích → khối lượng (k = tỷ trọng bề mặt lá / thân mía; mặc định 0.10 ≈ thân mía nặng gấp 10× lá trên cùng diện tích). Hiệu chuẩn lại theo số cân thực tế nhà máy.">
-              <span>k</span>
-              <input id="mass-k" type="number" min="0.01" max="1" step="0.01" value="0.10" aria-label="Hệ số quy đổi khối lượng k" />
-            </label>
-          </div>
-        </div>
       </section>
       <section class="insts">
         <div class="pane-head"><h2 class="grow">Vùng đã khoanh <span id="inst-count">0</span></h2></div>
@@ -286,15 +294,39 @@
           <button class="btn line danger" id="btn-clear-all">Xóa hết nhãn</button>
         </div>
       </section>
-      <section class="model">
-        <div class="pane-head"><h2 class="grow" id="model-ver-label">Chưa có model chung</h2><span class="muted" id="model-size-label"></span></div>
-        <p class="muted" id="model-meta-label"></p>
-        <p id="train-box" hidden></p>
-        <div class="prog-bar" id="train-bar" hidden><div id="train-prog"></div></div>
-        <div class="row"><label class="check-row grow"><input id="chk-continue" type="checkbox" checked /><span>Học tiếp bản này</span></label><button class="btn" id="btn-rollback" hidden>Về bản cũ</button></div>
-      </section>
     </aside>
   </div>
+
+  <div id="model-pop" class="model" popover>
+    <div class="pane-head"><h2 class="grow" id="model-ver-label">Chưa có model chung</h2><span class="muted" id="model-size-label"></span></div>
+    <p class="muted" id="model-meta-label"></p>
+    <p id="train-box" hidden></p>
+    <div class="prog-bar" id="train-bar" hidden><div id="train-prog"></div></div>
+    <div class="row"><label class="check-row grow"><input id="chk-continue" type="checkbox" checked /><span>Học tiếp bản này</span></label><button class="btn" id="btn-rollback" hidden>Về bản cũ</button></div>
+    <button class="btn key" id="btn-train" title="Chỉ học từ ảnh đã duyệt">Huấn luyện từ ảnh đã duyệt</button>
+  </div>
+
+  <div id="export-pop" popover>
+    <a class="btn" href="/api/report.csv" download style="color:inherit;text-decoration:none">Báo cáo theo xe (CSV)</a>
+    <button class="btn" id="btn-export">Bộ nhãn COCO và YOLO</button>
+  </div>
+
+  <dialog id="ticket-dlg" aria-labelledby="tk-title">
+    <h2 id="tk-title"></h2>
+    <form id="ticket-form">
+      <label>Mã phiếu<input class="field" name="code" required maxlength="30" autocomplete="off" /></label>
+      <label>Biển số<input class="field" name="plate" maxlength="20" autocomplete="off" /></label>
+      <label>Khối lượng (tấn)<input class="field" name="tons" type="number" min="0.01" max="500" step="any" required /></label>
+      <label>Nhân viên đánh giá (%)<input class="field" name="eye_pct" type="number" min="0" max="100" step="any" /></label>
+      <label title="TCVN 13745:2023: mẫu tối thiểu 10 kg">Mẫu cân (kg)<input class="field" name="sample_kg" type="number" min="0.01" max="10000" step="any" /></label>
+      <label>Lá rác trong mẫu (kg)<input class="field" name="sample_trash_kg" type="number" min="0" step="any" /></label>
+      <p class="full" id="tk-err" role="alert" hidden></p>
+      <div class="row full">
+        <button type="button" class="btn danger" id="btn-del-ticket">Xóa phiếu</button><span class="grow"></span>
+        <button type="button" class="btn line" id="btn-cancel-ticket">Hủy</button><button class="btn key">Lưu phiếu</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="help-pop" popover>
     <h2>Phím tắt</h2>
@@ -625,7 +657,7 @@
       pushUndo();
       for (let i = 0; i < maskBuf.length; i++) if (!maskBuf[i]) maskBuf[i] = 3;
       rebuildMaskCanvas(); draw(); saveCurrentMask();
-      showToast(`Đã tô ${(empty / maskBuf.length * 100).toFixed(1)}% còn trống thành "${CLASSES[3].name}". Ctrl+Z để hoàn tác.`);
+      showToast(`Đã tô ${fmtPct(empty / maskBuf.length * 100)} còn trống thành "${CLASSES[3].name}". Ctrl+Z để hoàn tác.`);
     }
 
     function hitInstance(pt) {
@@ -704,6 +736,7 @@
       el.dataset.s = s;
       el.textContent = { saving: 'Đang lưu...', saved: 'Đã lưu', dirty: 'Kết quả AI chưa lưu', error: 'Chưa lưu được' }[s] || '';
       document.getElementById('btn-save').hidden = s !== 'dirty' && s !== 'error';
+      renderApprove();
     }
     window.addEventListener('beforeunload', e => {
       if (['saving', 'dirty', 'error'].includes(saveState)) e.preventDefault();
@@ -722,55 +755,14 @@
         if (!res.ok) throw new Error(res.status);
         const st = await res.json();
         const item = images.find(x => x.id === id);
-        if (item) { item.labeled_pct = st.labeled_pct; item.instances = st.instances; }
-        renderImageList();
+        if (item) { item.labeled_pct = st.labeled_pct; item.instances = st.instances; item.approved = null; }
+        applyTickets(st);
         if (seq === saveSeq) setSaveState('saved');
       } catch (_) {
         if (seq === saveSeq) setSaveState('error');
         else if (curImg.id !== id) showToast(`Chưa lưu được nhãn của ảnh ${id}`);
       }
     }
-
-    const truckTonsInput = document.getElementById('truck-tons');
-    const massKInput = document.getElementById('mass-k');
-    if (localStorage.getItem('qns_truck_tons')) truckTonsInput.value = localStorage.getItem('qns_truck_tons');
-    if (localStorage.getItem('qns_mass_k')) massKInput.value = localStorage.getItem('qns_mass_k');
-    function fmtWeight(tons) {
-      if (!Number.isFinite(tons)) return '—';
-      if (tons < 1) return `${Math.round(tons * 1000).toLocaleString('vi-VN')} kg`;
-      return `${tons.toFixed(2)} tấn`;
-    }
-    let lastCnt = {1:0, 2:0, 3:0};
-    function updateWeightEstimate(cnt = lastCnt) {
-      const canePx = cnt[1] || 0, leafPx = cnt[2] || 0;
-      const ratioEl = document.getElementById('mass-ratio-val');
-      const trashEl = document.getElementById('mass-trash-val');
-      const caneEl = document.getElementById('mass-cane-val');
-      if (canePx + leafPx <= 0) {
-        ratioEl.textContent = '—';
-        trashEl.textContent = '—';
-        caneEl.textContent = '—';
-        return;
-      }
-      const totalTons = Math.max(0.1, parseFloat(truckTonsInput.value) || 20);
-      const k = Math.max(0.01, Math.min(1.0, parseFloat(massKInput.value) || 0.10));
-      const wLeaf = (k * leafPx) / (canePx + k * leafPx);
-      const trashTons = totalTons * wLeaf;
-      const caneTons = Math.max(0, totalTons - trashTons);
-      ratioEl.textContent = `${(wLeaf * 100).toFixed(1)}%`;
-      trashEl.textContent = fmtWeight(trashTons);
-      caneEl.textContent = fmtWeight(caneTons);
-    }
-    truckTonsInput.addEventListener('input', () => {
-      const v = parseFloat(truckTonsInput.value);
-      if (Number.isFinite(v) && v > 0) localStorage.setItem('qns_truck_tons', String(v));
-      updateWeightEstimate();
-    });
-    massKInput.addEventListener('input', () => {
-      const v = parseFloat(massKInput.value);
-      if (Number.isFinite(v) && v > 0) localStorage.setItem('qns_mass_k', String(v));
-      updateWeightEstimate();
-    });
 
     function updateLocalStats() {
       if (!maskBuf) return;
@@ -780,12 +772,8 @@
         const v = maskBuf[i];
         if (v > 0 && cnt[v] !== undefined) { labeled++; cnt[v]++; }
       }
-      lastCnt = cnt;
-      const pct = (labeled / maskBuf.length * 100).toFixed(0);
-      document.getElementById('cov-badge').textContent = `${pct}%`;
       const caneLeaf = cnt[1] + cnt[2];
-      document.getElementById('trash-ratio-val').textContent = caneLeaf > 0 ? (cnt[2] / caneLeaf * 100).toFixed(1) + '%' : '—';
-      updateWeightEstimate(cnt);
+      document.getElementById('trash-ratio-val').textContent = caneLeaf > 0 ? fmtPct(cnt[2] / caneLeaf * 100) : '—';
       renderClassList(cnt, maskBuf.length);
       renderInstanceList(labeled > 0);
     }
@@ -904,7 +892,7 @@
 
     // Keyboard shortcuts
     window.addEventListener('keydown', e => {
-      if (e.target.tagName === 'INPUT') return;
+      if (['INPUT', 'SELECT'].includes(e.target.tagName) || document.querySelector('dialog[open]')) return;
       if ((e.ctrlKey || e.metaKey) && !['z', 'y'].includes(e.key.toLowerCase())) return; // để yên phím tắt của trình duyệt
       if (e.target.tagName === 'BUTTON' && (e.key === 'Enter' || e.key === ' ')) return;
       if (e.code === 'Space') {
@@ -983,7 +971,7 @@
       wrap.innerHTML = '';
       for (let cid = 1; cid <= 3; cid++) {
         const info = CLASSES[cid];
-        const pct = cnt[cid] ? (cnt[cid] / tot * 100).toFixed(1) + '%' : '0%';
+        const pct = fmtPct((cnt[cid] || 0) / tot * 100);
         const b = document.createElement('button');
         b.className = 'cls-btn' + (activeClass === cid ? ' active' : '');
         b.style.cssText = `--c:${info.hex}`;
@@ -1051,7 +1039,7 @@
     function renderOnlineUsers(users = []) {
       const el = document.getElementById('online-badge');
       const count = Math.max(1, users.length);
-      el.textContent = `${count} người online`;
+      el.textContent = `${count} online`;
       el.title = users.length ? `Đang online: ${users.join(', ')}` : 'Đang online';
     }
 
@@ -1076,7 +1064,7 @@
       } else {
         verEl.textContent = 'Chưa có model chung';
         sizeEl.textContent = '';
-        metaEl.textContent = 'Vẽ nhãn rồi bấm Huấn luyện';
+        metaEl.textContent = 'Duyệt ảnh rồi bấm Huấn luyện';
         chk.disabled = true;
       }
       rbBtn.hidden = !m.can_rollback;
@@ -1101,11 +1089,114 @@
       } catch (_) {}
     }
 
+    // ---------- PHIẾU XE VÀ DUYỆT NHÃN ----------
+    let tickets = [], calib = { have: 0, need: 10 }, ticketSeq = 0;
+    const fmtPct = v => v == null ? '—' : v.toLocaleString('vi-VN', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + '%';
+    const ticketOf = id => tickets.find(t => t.images.includes(id));
+    async function api(method, url, body) {
+      const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(typeof d.detail === 'string' ? d.detail : `Lỗi server (${res.status})`);
+      return d;
+    }
+    const errText = e => e instanceof TypeError ? 'Mất kết nối server' : e.message;
+    function applyTickets(d) {
+      ticketSeq++; // bỏ kết quả đồng bộ đã gửi đi trước thay đổi này
+      tickets = d.tickets; calib = d.calib;
+      renderImageList(); renderTicketCard(); renderApprove();
+    }
+
+    function renderApprove() {
+      const b = document.getElementById('btn-approve'), a = curImg?.approved;
+      b.textContent = a ? 'Bỏ duyệt' : 'Duyệt ảnh';
+      b.className = a ? 'btn line' : 'btn key';
+      b.disabled = !maskBuf || !(curImg?.labeled_pct > 0) || ['saving', 'dirty', 'error'].includes(saveState);
+      b.title = a ? `${a.by} duyệt lúc ${a.at}` : 'Chỉ ảnh đã duyệt mới vào số liệu xe và huấn luyện';
+    }
+    document.getElementById('btn-approve').onclick = async e => {
+      const item = curImg;
+      e.currentTarget.disabled = true;
+      try {
+        const d = await api('POST', '/api/approve', { image_id: item.id, approved: !item.approved, user: getUserName() });
+        (images.find(x => x.id === item.id) || item).approved = d.approved;
+        applyTickets(d);
+      } catch (err) { showToast(errText(err)); renderApprove(); }
+    };
+
+    let cardHtml = '';
+    function renderTicketCard() {
+      const card = document.getElementById('ticket-card');
+      const t = ticketOf(curImg?.id);
+      const pick = `<select class="field" aria-label="Phiếu của ảnh này"${curImg ? '' : ' disabled'}><option value="">Chưa gắn phiếu</option>${tickets.map(x =>
+        `<option value="${escapeHtml(x.id)}"${x === t ? ' selected' : ''}>${escapeHtml(x.code)}${x.plate ? ', ' + escapeHtml(x.plate) : ''}</option>`).join('')}</select>`;
+      const html = `<div class="pane-head"><h2 class="grow">${t ? 'Phiếu ' + escapeHtml(t.code) : 'Phiếu xe'}</h2>${t
+        ? `<span class="st" data-s="${t.status}">${t.status_name}</span><button class="btn" data-edit="${escapeHtml(t.id)}">Sửa</button>` : ''}</div>${pick}` + (t ? `
+        <p class="tk-main" style="margin-top:8px"><span class="grow muted" title="Chỉ tính trên ảnh đã duyệt">Lá, ${t.approved_count}/${t.images.length} ảnh đã duyệt</span><strong>${fmtPct(t.area_pct)}</strong></p>
+        <div id="tk-bar" aria-hidden="true">${t.area_pct == null ? '' : `<span style="width:${100 - t.area_pct}%;background:${CLASSES[1].hex}"></span><span style="width:${t.area_pct}%;background:${CLASSES[2].hex}"></span>`}</div>
+        <dl class="kv">
+          <dt class="muted">Khối lượng xe</dt><dd>${t.tons.toLocaleString('vi-VN')} tấn</dd>
+          <dt class="muted">Nhân viên đánh giá</dt><dd>${fmtPct(t.eye_pct)}</dd>
+          <dt class="muted" title="${t.k ? 'Hệ số k của xe này: ' + t.k.toLocaleString('vi-VN') : ''}">Mẫu cân đối chứng</dt><dd>${fmtPct(t.sample_pct)}</dd>
+          ${calib.k ? `<dt class="muted" title="k = ${calib.k.toLocaleString('vi-VN')}, trung vị của ${calib.have} xe có mẫu">Khối lượng lá, ước tính</dt><dd>${fmtPct(t.mass_pct)}</dd>` : ''}
+        </dl>
+        ${calib.k ? '' : `<p class="muted" style="font-size:11px" title="Cần đủ xe đã duyệt có mẫu cân để tính hệ số quy đổi">% khối lượng: chờ mẫu cân, có ${calib.have}/${calib.need} xe</p>`}`
+        : '');
+      if (html === cardHtml) return; // không vẽ lại khi đang mở danh sách chọn
+      cardHtml = html; card.innerHTML = html;
+    }
+    async function assignImage(imageId, ticketId) {
+      try { applyTickets(await api('POST', '/api/assign', { image_id: imageId, ticket_id: ticketId || null })); }
+      catch (err) { showToast(errText(err)); cardHtml = ''; renderTicketCard(); }
+    }
+    document.getElementById('ticket-card').onchange = e => { const v = e.target.value; e.target.blur(); assignImage(curImg.id, v); };
+    document.getElementById('ticket-card').onclick = e => { const id = e.target.closest('[data-edit]')?.dataset.edit; if (id) openTicket(id); };
+
+    const ticketDlg = document.getElementById('ticket-dlg'), ticketForm = document.getElementById('ticket-form');
+    let editingId = null;
+    function ticketError(msg = '') {
+      const el = document.getElementById('tk-err');
+      el.textContent = msg; el.hidden = !msg;
+    }
+    function openTicket(id = null) {
+      const t = tickets.find(x => x.id === id);
+      editingId = t ? id : null;
+      document.getElementById('tk-title').textContent = t ? `Sửa phiếu ${t.code}` : 'Thêm phiếu xe';
+      document.getElementById('btn-del-ticket').hidden = !t;
+      for (const el of ticketForm.elements) if (el.name) el.value = t?.[el.name] ?? '';
+      ticketError(); ticketDlg.showModal();
+    }
+    document.getElementById('btn-new-ticket').onclick = () => openTicket();
+    document.getElementById('btn-cancel-ticket').onclick = () => ticketDlg.close();
+    ticketForm.onsubmit = async e => {
+      e.preventDefault();
+      const btn = e.submitter, body = {};
+      for (const el of ticketForm.elements) if (el.name) body[el.name] = el.type === 'number' ? (el.value === '' ? null : Number(el.value)) : el.value;
+      if (btn) btn.disabled = true;
+      try {
+        applyTickets(await api(editingId ? 'PUT' : 'POST', '/api/tickets' + (editingId ? '/' + editingId : ''), body));
+        ticketDlg.close();
+      } catch (err) { ticketError(errText(err)); }
+      if (btn) btn.disabled = false;
+    };
+    document.getElementById('btn-del-ticket').onclick = async () => {
+      if (!confirm('Xóa phiếu này? Ảnh và nhãn vẫn giữ, chuyển về "Chưa gắn phiếu".')) return;
+      try { applyTickets(await api('DELETE', '/api/tickets/' + editingId)); ticketDlg.close(); }
+      catch (err) { ticketError(errText(err)); }
+    };
+    // Canh bảng nhỏ ngay dưới nút mở nó
+    for (const id of ['model-pop', 'export-pop']) document.getElementById(id).addEventListener('beforetoggle', e => {
+      const b = document.querySelector(`[popovertarget="${id}"]`).getBoundingClientRect();
+      e.target.style.top = b.bottom + 6 + 'px';
+      e.target.style.right = Math.max(8, Math.min(innerWidth - b.right, innerWidth - 258)) + 'px';
+    });
+
     async function syncImagesQuietly() {
+      const seq = ticketSeq;
       try {
         const res = await fetch('/api/images');
         if (!res.ok) return;
         const data = await res.json();
+        if (seq !== ticketSeq) return;
         const prevId = curImg ? curImg.id : null;
         images = data.images || [];
         if (prevId) {
@@ -1114,7 +1205,7 @@
         }
         renderOnlineUsers(data.online_users || []);
         renderModelSummary(data.model);
-        renderImageList();
+        applyTickets(data);
       } catch (_) {}
     }
 
@@ -1124,7 +1215,9 @@
 
     let onlyTodo = false;
     function visibleImages() {
-      return images.filter(x => !onlyTodo || !(x.labeled_pct > 0) || x.id === curImg?.id);
+      const rank = new Map(tickets.flatMap(t => t.images).map((id, i) => [id, i]));
+      return images.filter(x => !onlyTodo || !x.approved || x.id === curImg?.id)
+        .sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) || 0);
     }
     function stepImage(d) {
       const list = visibleImages();
@@ -1137,20 +1230,31 @@
       const warn = othersOn(curImg);
       document.getElementById('editor-warn').hidden = !warn;
       document.getElementById('editor-warn').textContent = `${warn} cũng đang mở ảnh này. Ai lưu sau sẽ ghi đè.`;
-      document.getElementById('img-count').innerHTML = `Ảnh <span>${images.filter(x => x.labeled_pct > 0).length}/${images.length}</span>`;
-      const html = visibleImages().map(item => {
+      document.getElementById('img-count').innerHTML = `Ảnh <span>${images.filter(x => x.approved).length}/${images.length}</span>`;
+      const row = item => {
         const others = othersOn(item);
         const active = curImg && curImg.id === item.id;
         return `<button class="img-item${active ? ' active' : ''}" data-id="${escapeHtml(item.id)}" title="${escapeHtml(item.id)}, ${item.width}×${item.height}${others ? `, ${escapeHtml(others)} đang mở` : ''}"${active ? ' aria-current="true"' : ''}>
           <img src="${escapeHtml(encodeURI(item.url))}" alt="" loading="lazy" />
           <span class="img-title"><span>${escapeHtml(item.id.slice(0, -4))}</span>${escapeHtml(item.id.slice(-4))}</span>
-          <span class="img-meta${others ? ' editor' : ''}">${others ? escapeHtml(others) : item.labeled_pct > 0 ? `${Math.round(item.labeled_pct)}%` : ''}</span></button>`;
-      }).join('');
+          <span class="img-meta${others ? ' editor' : ''}">${others ? escapeHtml(others) : item.approved ? '<svg viewBox="0 0 24 24" role="img" aria-label="Đã duyệt"><path d="M5 12.500l4.500 4.500L19 7.500"/></svg>' : item.labeled_pct > 0 ? `${Math.round(item.labeled_pct)}%` : ''}</span></button>`;
+      };
+      const list = visibleImages(), loose = list.filter(x => !ticketOf(x.id));
+      const html = tickets.map(t => {
+        const mine = list.filter(x => t.images.includes(x.id));
+        if (onlyTodo && !mine.length) return '';
+        return `<div class="grp"><button data-ticket="${escapeHtml(t.id)}" title="Sửa phiếu ${escapeHtml(t.code)}"><b>${escapeHtml(t.code)}</b><span class="st" data-s="${t.status}">${t.status_name}</span></button>
+          <button class="btn icon" data-add="${escapeHtml(t.id)}" aria-label="Tải ảnh vào phiếu ${escapeHtml(t.code)}" title="Tải ảnh hoặc video vào phiếu này"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button></div>${mine.map(row).join('')}`;
+      }).join('') + (tickets.length && loose.length ? '<div class="grp muted">Chưa gắn phiếu</div>' : '') + loose.map(row).join('');
       if (html === listHtml) return; // đồng bộ mỗi 8–10 giây, không vẽ lại khi không đổi
       listHtml = html;
       document.getElementById('image-list').innerHTML = html;
     }
+    let uploadTicket = null;
     document.getElementById('image-list').onclick = e => {
+      const { ticket, add } = e.target.closest('[data-ticket], [data-add]')?.dataset || {};
+      if (ticket) return openTicket(ticket);
+      if (add) { uploadTicket = add; document.getElementById('file-upload').click(); return; }
       const id = e.target.closest('.img-item')?.dataset.id;
       const item = images.find(x => x.id === id);
       if (item) selectImage(item);
@@ -1163,7 +1267,7 @@
       saveSeq++; setSaveState('');
       // Khóa vẽ tới khi ảnh và nhãn cùng tải xong, để nhãn không bị lưu nhầm sang ảnh khác
       curImg = item; maskBuf = null; instances = []; undoStack = []; redoStack = []; selId = null; imgW = imgH = 0; isDrawing = false;
-      clearDraft(); renderInstanceList();
+      clearDraft(); renderInstanceList(); renderTicketCard();
       document.getElementById('cur-name').textContent = item.id;
       renderImageList();
       document.querySelector('.img-item.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -1185,6 +1289,7 @@
       }
       rebuildMaskCanvas();
       updateLocalStats();
+      renderApprove();
       fitToScreen();
     }
 
@@ -1203,6 +1308,9 @@
     }
 
     // ---------- CONTROLS ----------
+    document.getElementById('btn-theme').onclick = () => {
+      localStorage.setItem('qns_theme', document.documentElement.classList.toggle('dark') ? 'dark' : 'light');
+    };
     document.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => setTool(b.dataset.tool));
     document.querySelectorAll('[data-scale]').forEach(b => b.onclick = () => {
       samScale = Number(b.dataset.scale);
@@ -1230,7 +1338,7 @@
     document.getElementById('btn-zoom-in').onclick = () => zoomAt(cw / 2, ch / 2, 1.25);
     document.getElementById('btn-zoom-out').onclick = () => zoomAt(cw / 2, ch / 2, 0.8);
     document.getElementById('btn-save').onclick = saveCurrentMask;
-    document.getElementById('btn-upload').onclick = () => document.getElementById('file-upload').click();
+    document.getElementById('btn-upload').onclick = () => { uploadTicket = null; document.getElementById('file-upload').click(); };
     document.getElementById('btn-reset-zoom').onclick = fitToScreen;
     document.getElementById('btn-commit').onclick = commitDraft;
     document.getElementById('btn-clear-draft').onclick = clearDraft;
@@ -1242,7 +1350,7 @@
       showToast('Đã xóa sạch nhãn trên ô ảnh này');
     };
 
-    async function uploadFiles(files) {
+    async function uploadFiles(files, ticketId = null) {
       if (!files.length) return;
       const btn = document.getElementById('btn-upload');
       if (btn.disabled) { showToast('Đang tải lượt trước, chờ xong rồi thử lại'); return; }
@@ -1259,13 +1367,14 @@
         } catch (_) { failed.push(file.name); }
       }
       btn.disabled = false;
+      if (ticketId) for (const name of added) await assignImage(name.replace(/\.[^.]+$/, ''), ticketId);
       if (added.length) await initImages(added[0]);
       showToast(failed.length ? `Thêm ${added.length} ảnh. Không tải được: ${failed.join(', ')}` : `Đã thêm ${added.length} ảnh`);
     }
     document.getElementById('file-upload').onchange = async e => {
       const files = [...e.target.files];
       e.target.value = '';
-      await uploadFiles(files);
+      await uploadFiles(files, uploadTicket);
     };
     window.addEventListener('dragover', e => { e.preventDefault(); stageWrap.classList.add('drop'); });
     window.addEventListener('dragleave', e => { if (!e.relatedTarget) stageWrap.classList.remove('drop'); });
@@ -1290,6 +1399,7 @@
       const pct = s.total_steps > 0 ? Math.round(s.step / s.total_steps * 100) : 0;
       document.getElementById('train-bar').hidden = !s.running;
       document.getElementById('train-prog').style.width = pct + '%';
+      document.getElementById('btn-model').textContent = s.running ? `Huấn luyện ${pct}%` : 'Model';
       if (s.running && !pollTimer) {
         pollTimer = setInterval(pollTrain, 1200);
       } else if (!s.running && pollTimer) {
@@ -1307,6 +1417,7 @@
       });
       const d = await res.json();
       showToast(d.message);
+      if (!d.ok) return pollTrain();
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(pollTrain, 1200);
       pollTrain();
@@ -1361,10 +1472,10 @@
       document.getElementById('btn-predict-ai').title = `Dùng model chung tô nhãn cho ảnh đang mở (server dùng ${data.device.toUpperCase()})`;
       renderOnlineUsers(data.online_users || []);
       renderModelSummary(data.model);
-      renderImageList();
+      applyTickets(data);
       if (images.length > 0) {
-        const target = selectFilename ? images.find(x => x.filename === selectFilename) : images[0];
-        await selectImage(target || images[0]);
+        const target = selectFilename ? images.find(x => x.filename === selectFilename) : null;
+        await selectImage(target || visibleImages()[0]);
       } else {
         sendPresence();
       }

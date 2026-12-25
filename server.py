@@ -21,10 +21,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from transformers import SamModel, SamProcessor, SegformerConfig, SegformerModel, Dinov2Model
+
+import tickets
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -466,12 +468,12 @@ def mask_stats(image_id: str):
         except Exception:
             n_inst = 0
     if m_mt == 0.0:
-        res = {"labeled_pct": 0.0, "instances": n_inst, "classes": {}}
+        res = {"labeled_pct": 0.0, "instances": n_inst, "classes": {}, "cane_px": 0, "leaf_px": 0}
         _mask_stat_cache[image_id] = ((m_mt, i_mt), res)
         return res
     m = cv2.imread(str(mpath), cv2.IMREAD_GRAYSCALE)
     if m is None:
-        return {"labeled_pct": 0.0, "instances": n_inst, "classes": {}}
+        return {"labeled_pct": 0.0, "instances": n_inst, "classes": {}, "cane_px": 0, "leaf_px": 0}
     tot = m.size
     labeled = int((m > 0).sum())
     cls_counts = {str(c): round(float((m == c).sum() / max(1, tot) * 100.0), 1) for c in range(1, NUM_CLASSES)}
@@ -479,9 +481,14 @@ def mask_stats(image_id: str):
         "labeled_pct": round(labeled / max(1, tot) * 100.0, 1),
         "instances": n_inst,
         "classes": cls_counts,
+        "cane_px": int((m == 1).sum()),
+        "leaf_px": int((m == 2).sum()),
     }
     _mask_stat_cache[image_id] = ((m_mt, i_mt), res)
     return res
+
+def ticket_summary():
+    return tickets.summarize({p.stem: mask_stats(p.stem) for p in list_image_files()})
 
 @app.get("/")
 def root():
@@ -507,6 +514,7 @@ def update_presence(req: PresenceReq):
 @app.get("/api/images")
 def get_images():
     by_img, online_users = get_editors_by_image()
+    approved = tickets.load()["approved"]
     items = []
     for p in list_image_files():
         try:
@@ -521,6 +529,7 @@ def get_images():
             "height": h,
             "url": f"/api/image/{p.name}",
             "editors": by_img.get(p.stem, []),
+            "approved": approved.get(p.stem),
             **st,
         })
     return {
@@ -529,7 +538,58 @@ def get_images():
         "device": device,
         "online_users": online_users,
         "model": get_model_summary(),
+        **ticket_summary(),
     }
+
+def _require_image(image_id: str):
+    if not any(p.stem == image_id for p in list_image_files()):
+        raise HTTPException(404, "Không tìm thấy ảnh")
+
+@app.post("/api/tickets")
+def create_ticket(req: tickets.TicketReq):
+    return {"id": tickets.save_ticket(req), **ticket_summary()}
+
+@app.put("/api/tickets/{ticket_id}")
+def update_ticket(ticket_id: str, req: tickets.TicketReq):
+    return {"id": tickets.save_ticket(req, ticket_id), **ticket_summary()}
+
+@app.delete("/api/tickets/{ticket_id}")
+def remove_ticket(ticket_id: str):
+    tickets.delete_ticket(ticket_id)
+    return ticket_summary()
+
+class AssignReq(BaseModel):
+    image_id: str
+    ticket_id: Optional[str] = None
+
+@app.post("/api/assign")
+def assign_image(req: AssignReq):
+    _require_image(req.image_id)
+    tickets.assign(req.image_id, req.ticket_id)
+    return ticket_summary()
+
+class ApproveReq(BaseModel):
+    image_id: str
+    approved: bool
+    user: str = "Thành viên"
+
+@app.post("/api/approve")
+def approve_image(req: ApproveReq):
+    _require_image(req.image_id)
+    if req.approved:
+        if mask_stats(req.image_id)["labeled_pct"] <= 0:
+            raise HTTPException(400, "Ảnh chưa có nhãn để duyệt.")
+        tickets.approve(req.image_id, req.user.strip()[:28] or "Thành viên", datetime.now().strftime("%d/%m %H:%M"))
+    else:
+        tickets.unapprove(req.image_id)
+    return {"approved": tickets.load()["approved"].get(req.image_id), **ticket_summary()}
+
+@app.get("/api/report.csv")
+def ticket_report():
+    return Response(
+        tickets.report_csv(ticket_summary()), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="tap-chat-theo-xe-{datetime.now():%Y%m%d-%H%M}.csv"'},
+    )
 
 @app.get("/api/model/info")
 def get_model_info():
@@ -667,13 +727,14 @@ def save_mask(req: SaveMaskReq):
     mask = np.clip(mask, 0, NUM_CLASSES - 1).astype(np.uint8)
 
     with io_lock:
+        tickets.unapprove(safe_id)  # nhãn đổi thì phải duyệt lại, trước khi ghi để huấn luyện không lấy nhầm
         tmp_m = MASK_DIR / f"._tmp_{safe_id}.png"
         cv2.imwrite(str(tmp_m), mask)
         os.replace(str(tmp_m), str(MASK_DIR / f"{safe_id}.png"))
         tmp_i = INST_DIR / f"._tmp_{safe_id}.json"
         tmp_i.write_text(json.dumps(req.instances, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp_i), str(INST_DIR / f"{safe_id}.json"))
-    return {"ok": True, **mask_stats(safe_id)}
+    return {"ok": True, **mask_stats(safe_id), **ticket_summary()}
 
 @app.post("/api/upload")
 async def upload_media(file: UploadFile = File(...)):
@@ -1026,7 +1087,9 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
             })
             pairs = []
             with io_lock:
+                approved = tickets.load()["approved"]
                 for p in list_image_files():
+                    if p.stem not in approved: continue
                     mp = MASK_DIR / f"{p.stem}.png"
                     if not mp.exists(): continue
                     m = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
@@ -1036,7 +1099,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                     pairs.append((im, m))
 
             if len(pairs) == 0:
-                raise RuntimeError("Chưa có ảnh nào được vẽ nhãn (cần vẽ ít nhất 1 ảnh trước khi train).")
+                raise RuntimeError("Chưa có ảnh nào đã duyệt với nhãn từ 5% diện tích trở lên.")
 
             cutouts, bg_patches = _extract_cutouts_and_bgs(pairs)
             n_fg_classes = sum(1 for cid in (1, 2) if cutouts[cid])
@@ -1297,6 +1360,8 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
 def start_train(req: TrainReq):
     if train_state["running"]:
         return {"ok": False, "message": "Hệ thống đang huấn luyện model chung, vui lòng đợi xong."}
+    if not tickets.load()["approved"]:
+        return {"ok": False, "message": "Chưa có ảnh nào được duyệt. Duyệt ít nhất 1 ảnh rồi huấn luyện."}
     th = threading.Thread(
         target=_train_worker,
         args=(max(40, min(600, req.steps)), req.continue_from_existing, (req.trained_by or "Thành viên")[:28]),
