@@ -5,6 +5,7 @@ import json
 import os
 import threading
 import uuid
+from datetime import datetime
 from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
@@ -29,11 +30,15 @@ class TicketReq(BaseModel):
     sample_trash_kg: Optional[float] = Field(None, ge=0)
 
 
+class RunReq(BaseModel):
+    name: str = Field("", max_length=60)
+
+
 def load():
     # File hỏng thì báo lỗi, không coi như rỗng: lần ghi sau sẽ xóa mất phiếu
-    if not STORE.exists():
-        return {"tickets": [], "approved": {}}
-    return json.loads(STORE.read_text(encoding="utf-8"))
+    state = json.loads(STORE.read_text(encoding="utf-8")) if STORE.exists() else {"tickets": [], "approved": {}}
+    state.setdefault("runs", [])  # file cũ chưa có các lần huấn luyện
+    return state
 
 
 @contextmanager
@@ -98,6 +103,50 @@ def unapprove(image_id: str):
             state["approved"].pop(image_id, None)
 
 
+def _run(state, run_id):
+    r = next((r for r in state["runs"] if r["id"] == run_id), None)
+    if r is None:
+        raise HTTPException(404, "Không tìm thấy lần huấn luyện.")
+    return r
+
+
+def require_run(run_id: str):
+    _run(load(), run_id)
+
+
+def create_run(name: str = "") -> str:
+    name = name.strip()
+    with edit() as state:
+        if not name:
+            used, n = {r["name"] for r in state["runs"]}, len(state["runs"]) + 1
+            while f"Lần {n}" in used:
+                n += 1
+            name = f"Lần {n}"
+        run_id = uuid.uuid4().hex[:8]
+        # images là nguồn duy nhất cho ảnh của lần: không lưu thêm số đếm hay cờ nào khác
+        state["runs"].append({"id": run_id, "name": name, "created_at": datetime.now().isoformat(timespec="seconds"), "images": [], "version": None})
+    return run_id
+
+
+def rename_run(run_id: str, name: str):
+    name = name.strip()
+    if not name:
+        raise HTTPException(400, "Nhập tên lần huấn luyện.")
+    with edit() as state:
+        _run(state, run_id)["name"] = name
+
+
+def add_run_images(run_id: str, image_ids: list):
+    with edit() as state:
+        r = _run(state, run_id)
+        r["images"] += [i for i in dict.fromkeys(image_ids) if i not in r["images"]]
+
+
+def set_run_version(run_id: str, version: int):
+    with edit() as state:
+        _run(state, run_id)["version"] = version
+
+
 def summarize(stats: dict):
     """stats: {image_id: kết quả mask_stats}. Diện tích chỉ tính trên ảnh đã duyệt."""
     state = load()
@@ -131,7 +180,8 @@ def summarize(stats: dict):
         cane, leaf = r.pop("_px")
         if k_all and cane + leaf:
             r["mass_pct"] = round(k_all * leaf / (cane + k_all * leaf) * 100, 1)
-    return {"tickets": rows, "calib": {"have": len(ks), "need": CALIB_NEED, "k": round(k_all, 3) if k_all else None}}
+    runs = [{**r, "images": [i for i in r["images"] if i in stats]} for r in state["runs"]]
+    return {"runs": runs, "tickets": rows, "calib": {"have": len(ks), "need": CALIB_NEED, "k": round(k_all, 3) if k_all else None}}
 
 
 def report_csv(summary: dict) -> str:

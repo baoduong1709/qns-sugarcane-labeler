@@ -7,6 +7,7 @@ import time
 import uuid
 import shutil
 import base64
+import re
 import threading
 import random
 import traceback
@@ -20,7 +21,7 @@ from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -99,6 +100,7 @@ def get_model_summary():
         "version": latest["version"] if latest else 0,
         "latest": latest,
         "history_count": len(hist),
+        "history": hist,
         "can_rollback": len(backups) > 0,
         "size_mb": round(ACTIVE_CKPT.stat().st_size / (1024 * 1024), 1) if has_ckpt else 0.0,
     }
@@ -149,6 +151,7 @@ train_state = {
     "mode": "continue",
     "checkpoint": str(ACTIVE_CKPT) if ACTIVE_CKPT.exists() else None,
     "error": None,
+    "run_id": None,
 }
 
 def unload_b2_model():
@@ -545,6 +548,19 @@ def _require_image(image_id: str):
     if not any(p.stem == image_id for p in list_image_files()):
         raise HTTPException(404, "Không tìm thấy ảnh")
 
+@app.get("/api/runs")
+def list_runs():
+    return {"runs": ticket_summary()["runs"]}
+
+@app.post("/api/runs")
+def create_run(req: tickets.RunReq = tickets.RunReq()):
+    return {"id": tickets.create_run(req.name), **ticket_summary()}
+
+@app.put("/api/runs/{run_id}")
+def rename_run(run_id: str, req: tickets.RunReq):
+    tickets.rename_run(run_id, req.name)
+    return {"id": run_id, **ticket_summary()}
+
 @app.post("/api/tickets")
 def create_ticket(req: tickets.TicketReq):
     return {"id": tickets.save_ticket(req), **ticket_summary()}
@@ -736,14 +752,22 @@ def save_mask(req: SaveMaskReq):
         os.replace(str(tmp_i), str(INST_DIR / f"{safe_id}.json"))
     return {"ok": True, **mask_stats(safe_id), **ticket_summary()}
 
+def _media_stem(prefix: str):
+    # Mã ngẫu nhiên đi kèm giây, để hai file tải cùng giây không ghi đè nhau
+    return f"{prefix}_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+
 @app.post("/api/upload")
-async def upload_media(file: UploadFile = File(...)):
-    name = Path(file.filename).name
+async def upload_media(file: UploadFile = File(...), run_id: Optional[str] = Form(None), run_id_q: Optional[str] = Query(None, alias="run_id")):
+    run_id = run_id or run_id_q
+    if run_id:
+        tickets.require_run(run_id)  # sai id thì dừng trước khi ghi file
+    name = Path(file.filename or "").name
     ext = Path(name).suffix.lower()
     content = await file.read()
     added = []
     if ext in {".jpg", ".jpeg", ".png", ".webp"}:
-        stem = f"up_{int(time.time())}_{Path(name).stem[:24]}"
+        safe = re.sub(r"[^\w-]+", "_", Path(name).stem)[:24]
+        stem = f"{_media_stem('up')}_{safe}"
         out_p = IMG_DIR / f"{stem}.jpg"
         im = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
         if im is None:
@@ -756,8 +780,9 @@ async def upload_media(file: UploadFile = File(...)):
     elif ext in {".mp4", ".avi", ".mkv", ".mov"}:
         tmp_vid = DATA_DIR / f"_tmp_{uuid.uuid4().hex}{ext}"
         tmp_vid.write_bytes(content)
+        vid = _media_stem("vid")
         cap = cv2.VideoCapture(str(tmp_vid))
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+        total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))  # file hỏng báo -1
         picks = np.linspace(0, max(0, total - 1), min(6, total)).astype(int)
         for k, fidx in enumerate(picks, start=1):
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(fidx))
@@ -766,13 +791,17 @@ async def upload_media(file: UploadFile = File(...)):
             h, w = fr.shape[:2]
             if w > 1280:
                 fr = cv2.resize(fr, (1280, int(h * 1280 / w)), interpolation=cv2.INTER_AREA)
-            out_p = IMG_DIR / f"vid_{int(time.time())}_f{k:02d}.jpg"
+            out_p = IMG_DIR / f"{vid}_f{k:02d}.jpg"
             cv2.imwrite(str(out_p), fr, [cv2.IMWRITE_JPEG_QUALITY, 94])
             added.append(out_p.name)
         cap.release()
         tmp_vid.unlink(missing_ok=True)
+        if not added:
+            raise HTTPException(400, "Không đọc được video")
     else:
         raise HTTPException(400, "Chỉ hỗ trợ ảnh (.jpg/.png) hoặc video (.mp4/.avi/.mkv)")
+    if run_id:
+        tickets.add_run_images(run_id, [Path(n).stem for n in added])
     return {"ok": True, "added": added}
 
 @app.post("/api/export")
@@ -865,6 +894,7 @@ class TrainReq(BaseModel):
     steps: int = 300
     continue_from_existing: bool = True
     trained_by: str = "Thành viên"
+    run_id: Optional[str] = None
 
 def _extract_cutouts_and_bgs(pairs):
     """Extract clean isolated foreground cutouts (1=Cây mía, 2=Lá mía) and background patches (3=Vật khác / nền)
@@ -1070,7 +1100,7 @@ def _compute_boundary_focal_dice_loss(logits, yb, cls_w):
     lovasz = _lovasz_softmax_loss(probs[:, 1:], yb)
     return focal + 0.55 * lovasz + 0.35 * dice
 
-def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: str):
+def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: str, run_id: Optional[str] = None):
     global train_state
     t_start = time.perf_counter()
     dino_steps = 180
@@ -1081,7 +1111,7 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
         try:
             train_state.update({
                 "running": True, "step": 0, "total_steps": grand_total,
-                "loss": None, "trained_by": trained_by,
+                "loss": None, "trained_by": trained_by, "run_id": run_id,
                 "mode": "continue" if (continue_from_existing and ACTIVE_CKPT.exists()) else "scratch",
                 "status": "Đang gom toàn bộ nhãn & trích mẫu Copy-Paste...", "error": None,
             })
@@ -1342,6 +1372,8 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
                 "backup_file": backup_name,
             })
             save_model_history(hist)
+            if run_id:
+                tickets.set_run_version(run_id, new_ver)
             train_state["checkpoint"] = str(ACTIVE_CKPT)
             train_state["status"] = f"Đã cập nhật Ensemble B4+DINOv2-Large v{new_ver} ({len(pairs)} ảnh · B4={b4_loss} · DINO-L={dino_loss} · {train_state['elapsed_sec']}s)"
         except Exception as e:
@@ -1358,13 +1390,15 @@ def _train_worker(total_steps: int, continue_from_existing: bool, trained_by: st
 
 @app.post("/api/train")
 def start_train(req: TrainReq):
+    if req.run_id:
+        tickets.require_run(req.run_id)
     if train_state["running"]:
         return {"ok": False, "message": "Hệ thống đang huấn luyện model chung, vui lòng đợi xong."}
     if not tickets.load()["approved"]:
         return {"ok": False, "message": "Chưa có ảnh nào được duyệt. Duyệt ít nhất 1 ảnh rồi huấn luyện."}
     th = threading.Thread(
         target=_train_worker,
-        args=(max(40, min(600, req.steps)), req.continue_from_existing, (req.trained_by or "Thành viên")[:28]),
+        args=(max(40, min(600, req.steps)), req.continue_from_existing, (req.trained_by or "Thành viên")[:28], req.run_id),
         daemon=True,
     )
     th.start()
